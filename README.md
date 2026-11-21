@@ -33,7 +33,9 @@ services.drive = {
 };
 ```
 
-Then, once, as that user: `drive auth`. The Drive appears at `~/Drive`.
+Then, once, as that user: `drive auth`. The first sign-in on a machine takes its OAuth client from an
+rclone configuration whose Drive remote has a client of its own: `drive auth --rclone FILE` (the remote
+`gdrive`, or `--remote NAME`). The Drive appears at `~/Drive`.
 
 `services.drive.statePaths` (read-only) lists what has to outlive a reinstall or an erased root: the store
 under `/var/lib/drive` and the sign-in in `~/.config/drive`. The module persists nothing by itself; a host
@@ -69,9 +71,10 @@ says `door of another version`, and each side says once in its log which version
 
 ## The delete brake
 
-A batch of more deletions than `--delete-limit` (50), made here or reported by the Drive, is not carried
-out. It waits, listed by `drive held`, until `drive resume` or `drive keep`. The batch is still held after
-the engine or the machine restarts, and a yes covers only the batch that was waiting when it was given.
+A batch of more deletions than `--delete-limit` (50), or of more than three when they are over a tenth of
+everything there is, made here or reported by the Drive, is not carried out. It waits, listed by
+`drive held`, until `drive resume` or `drive keep`. The batch is still held after the engine or the
+machine restarts, and a yes covers only the batch that was waiting when it was given.
 
 ## When in doubt
 
@@ -122,33 +125,14 @@ the next try asks the session how many bytes it has and sends the rest, for as l
 size and time it was; a file that changed meanwhile, or a session the Drive no longer has, starts anew. A
 session that turns out to hold the whole file gives the file back, so an upload whose answer was lost is
 not sent twice. curl resumes no HTTP upload by itself, so the rest of the file is piped to it with its place
-and length said. Against the real Drive this path has not run yet: it is exercised against the fake only.
+and length said.
 
 A file is sent by a curl that runs beside the engine. The engine looks ten times a second whether it has
 arrived and meanwhile answers the mount and the commands, so a large upload holds up nothing but the next
 upload and the reading of the remote feed. When the curl ends, what the Drive made of the file is written
-down exactly as before; a file deleted here while it was on its way is trashed on the Drive again.
+down; a file renamed here while it was on its way keeps its new name, and one deleted here stays deleted.
 
 ## Known gaps
 
-- While a file is on its way the remote feed is not read, so a change made elsewhere arrives after the
-  upload has; and one file is sent at a time.
-
-- A program that deletes fewer files per pass of the engine than the limit is never held: the brake counts
-  what is pending at once, not what was deleted over time.
-- An upload the Drive refuses for a reason that is neither transient nor quota (a plain 400 or 403) is
-  tried again about once a second.
-- The tray and the status window say "Offline" for a refused sign-in and "Syncing" for a full disk or a
-  full Drive; only `drive status` gives the reason.
-- A yes given while the Drive cannot be reached can stay in force for the next batch the Drive reports.
-- A pinned file whose download ends in an error other than "offline" leaves the queue until the engine
-  restarts.
-- A disk with no room at all reads as offline, because the feed position cannot be written.
-- A busy or unreachable Drive is not waited out on the engine's one thread: a call that fails that way
-  returns at once and the next is not made before a growing pause (half a second up to sixteen, or what
-  the Drive asked for) has passed, during which the mount and the commands are answered as usual. Only
-  the first listing of the whole Drive still waits in place.
-- The engine does one transfer at a time and answers the mount and commands between transfers. While one
-  large file is on its way it answers nobody: opening a file that is not downloaded waits for it, and
-  `drive status` says what the engine last wrote down, marked as such.
-- macOS is not supported.
+What is known to be wrong or missing is an issue: https://github.com/schiffy91/drive/issues. macOS is not
+supported.

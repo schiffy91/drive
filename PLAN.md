@@ -1,6 +1,6 @@
 # Drive: a Google Drive client for Linux, in BTRC
 
-Status: plan for review, second draft (2026-11-13). Nothing here is built yet.
+Status: built, and in use on the desktop since 2026-11-13 and on the Deck since 2026-11-14. The plan stands below as it was written (second draft, 2026-11-13), with what was measured and proved added to it. It was written while the client was part of schiffy91/nixos, so its paths, option names and test nodes are that repository's of the time; the README has today's. Open work is not kept here but in the issues: https://github.com/schiffy91/drive/issues.
 
 Changes from the first draft, after review:
 
@@ -118,7 +118,7 @@ File states: `cloud` (nothing or part downloaded), `local` (complete, may be evi
 - **Placement:** every machine declares the same pinned folders by their Drive path; a machine may add where one of them is stored (the Deck: the SD card). It still appears in place under `~/Drive`. If the volume is absent the folder is "unavailable", not "deleted". The volume must be ext4 or btrfs (extended attributes, hard links, sparse files). A move across the boundary keeps the file's Drive id, so it stays a rename on Drive.
 - **How placement works:** the door holds every folder it has seen as an open handle to a real folder and performs each operation relative to a handle, never by building paths. A placement is one substitution: looking up that folder's name returns a handle to the other location (`UserspaceForwarding.redirect` in btrc). Everything beneath follows from the handles. Each location carries its own `ids/`, `trash/` and `tmp/`; the journal stays in the main store. No mounts inside the store and no graph of our own; the kernel's directory tree is the graph.
 - **As built:** in the main tree the folder is an empty stand-in. The location counts as present only if its tree carries the stand-in's Drive id, so an unmounted card, another card or a bare mount point all read as absent. Absent means: listed by name, entering it fails with "no such device or address", the door lets go of everything it held there so the volume can be removed, nothing is downloaded for it, and the engine stops reading the change feed until it is back, so nothing the Drive says about it is skipped. `drive place FOLDER` moves a folder onto its volume once; the folder on the volume must already exist, so nothing is ever written to a bare mount point. A placed folder and the folders it is under cannot be renamed, moved or removed on this machine ("device or resource busy").
-- **Not built yet:** a move across the boundary is a copy and a delete (`mv` does it), so the Drive sees a new file and a trashed one rather than a rename. If another machine renames or trashes a placed folder or a folder above it, this machine holds until its declaration is changed.
+- **Not built:** a move across the boundary as a rename on the Drive, and following a placed folder that another machine renames or trashes: [#11](https://github.com/schiffy91/drive/issues/11).
 - **Encryption:** the client does not encrypt. Files are as protected as the volume they sit on: the system disk is encrypted, the Deck's SD card today is not.
 - **Google Docs, Sheets, Slides:** small link files that open in the browser.
 
@@ -137,7 +137,6 @@ The other systems do not fully prevent this either. On macOS a program that read
 - **Where no dialog can show** (Game Mode on the Deck, an SSH session, no display): the reads fail at the budget and `drive readers` shows what was stopped and lets it be allowed from the command line.
 - **Memory.** Answers are remembered per application; `drive readers` lists and changes them; defaults are declared in the NixOS module.
 - **Hint for cooperative tools.** Placeholders report zero allocated blocks, the conventional sign of an offline file.
-- **Later:** previews for not-downloaded files from Drive's own thumbnails, so a file manager shows them without reading content.
 - Pinned folders are never affected: everything in them is local.
 
 ## Remote changes: push, with the change feed as the record
@@ -220,6 +219,8 @@ Each ends with its tests passing and a short note of what was proved.
 - **M6 Everyday use.** Full CLI, tray status, pin and unpin from Dolphin's context menu, `drive auth login`.
 - **M7 Hardening.** Convergence soak, thumbnails for placeholders.
 
+M0 to M5 are done, and of M6 the commands and the tray. The convergence soak is the flake's `nightly.convergence-seeds`. What is left is in the issues: pinning from the file manager's menu ([#15](https://github.com/schiffy91/drive/issues/15)), a sign-in that needs no rclone configuration ([#10](https://github.com/schiffy91/drive/issues/10)), previews of files that are not downloaded ([#16](https://github.com/schiffy91/drive/issues/16)).
+
 ## Encrypting the Deck's SD card (before the Deck's cutover)
 
 Separate from the client, but it decides where the Deck's placement points, so it was meant to go first. The mechanism is built and tested; the real card is not formatted, because that waits for a yes, so the Deck's library went onto the plain card instead (see "Built so far" and "The Deck's cutover").
@@ -276,7 +277,7 @@ Not decided by the plan: whether a measured slowdown is acceptable. The numbers 
     - Not touched by the erase-on-boot root: only `/` and `/home` are reset at boot. The card is its own device, and its key file and header copy are on `/var`, which is kept.
     - Proved at the owner's restart of the Deck (2026-11-15, 10:13): the card opened at boot from the key file with nothing typed and was mounted at `/sd` six seconds after the unit started; the Drive came up online on it.
     - A Steam library on the card: Steam could not make one at `/sd`, whose top folder is root's, and did not list the card under Storage. The card module now makes `/sd/steam` for the user where there is a Steam and tells a running Steam about it when the card arrives (`sd-card-steam-library`); Steam's own list of libraries then holds `/sd/steam`. Whether the Storage page shows it is for the owner to see.
-    - Not yet proved on the Deck itself, because each needs the owner: a real sleep and wake with the card in, and what Game Mode says about a card it cannot read.
+    - Not yet proved on the Deck itself: [#17](https://github.com/schiffy91/drive/issues/17).
   - **The card is one volume of a storage interface (2026-11-15).** A card is one kind of external storage, and other machines will have USB drives, so what was built for the card is now built for any number of named volumes: `settings.disk.sdCard` became `settings.disk.storage.<name>`, the module `sd-card.nix` became `storage.nix`, `nixosctl sd-card` became `nixosctl storage [volume]`, and the VM scenario `sd-card` became `storage`, which now runs a card and a USB drive side by side. The Deck's card is the volume `sdcard` with the label, container name, key file and mount point it was prepared with, so nothing on the card changed; a check holds those four. The entries above use the names of their day.
 
 ## M0 results
@@ -331,7 +332,7 @@ Measured on the Deck itself on 2026-11-14 (kernel 7.2.10-valve1, the library pla
 
 So the reader, the bus (SDR104 at 200 MHz, no errors counted), the kernel and the client's way of writing are all fine, and the card can read at full speed; what is slow is particular stretches of it, and writing a slow file again makes it fast. One file the client downloaded during the adoption, while 42,000 files were being renamed and labelled on the card, landed in such a stretch and is as slow as its neighbours; why those stretches are slow is not known. The contents are right regardless: a sample of 5,084 files (the firmware, the saves and four systems' games, 2 GB) was read through the mount and every one matched the Drive's checksum.
 
-What follows from it: until the library is written again, a large game loads slowly from this card, as it did before the cutover. Writing it again is what the format for encryption brings anyway (the library is refilled from the Drive afterwards), and the numbers above say the refilled files should read at the card's full speed; that is to be measured then, not assumed. Reading all 892 GB off the card to check or to rewrite it in place would take over three days at this speed, which is why the adoption went by size and time.
+What follows from it: until the library is written again, a large game loads slowly from this card, as it did before the cutover. Writing it again is what the format for encryption brings anyway (the library is refilled from the Drive afterwards), and the numbers above say the refilled files should read at the card's full speed; that is to be measured then, not assumed ([#17](https://github.com/schiffy91/drive/issues/17)). Reading all 892 GB off the card to check or to rewrite it in place would take over three days at this speed, which is why the adoption went by size and time.
 
 ## What each milestone proved
 
@@ -375,7 +376,7 @@ Done without a restart, with the screen off and sleep held off, in this order:
 
 The Deck's configuration is also installed and booted in a VM from this tree by its required node, `host-boot-the Deck-VM-secure`, which passes: the unlock screen draws and shows a typed key, the password unlocks, both boots reach "running" with the Drive mounted for the user, and Secure Boot is enforced on the second. Three things in the test, none in the Deck, kept it from passing before. It asked for the unlock program the Deck stopped using on 2026-11-07. It expected the Deck to enrol its keys again by itself after the firmware loses them, which no host does since the same date. And the VM's screen stayed black before the password: the Deck's kernel sets up no console on the VM's display, so nothing had asked that display what was plugged in, and Plymouth draws only on outputs already known to be connected. The VM adapter now asks before Plymouth starts (`probe-virtual-display` in `tests/hosts/vm-adapter.nix`); the real panel is probed by its own driver. The touch keyboard's own scenarios (`initrd-touch-unlock`, also rotated) pass on this tree, and the part of the Deck's boot image that asks for the password is unchanged from the one it last booted with.
 
-Since then (2026-11-14, evening) the Deck has an encrypted card at `/sd` and the library is being filled onto it from the Drive; see "Encrypting the Deck's SD card". Not done: the Deck has not been restarted on the new system; its boot image differs from the one it booted only in the reset-on-boot program, which the reset scenarios and the desktop's own boots cover.
+Since then (2026-11-14, evening) the Deck has an encrypted card at `/sd` and the library is being filled onto it from the Drive; see "Encrypting the Deck's SD card". The Deck was restarted on the new system on 2026-11-15.
 
 ## The tray icon and its window (2026-11-14)
 
@@ -427,11 +428,10 @@ Run on 2026-11-14: all five runs failed, each in its step; the node's report nam
 
 ## Known limits
 
+What is to be changed is in the issues (https://github.com/schiffy91/drive/issues). What is left here is how the client behaves by design, and what was measured.
+
 - Small pinned files (up to 1 MiB) are fetched several at a time, eight by default (`--several`), in one request run; one that is refused in such a run is asked for again by itself. Before this the Deck filled its card at a little over one small file a second (2026-11-14, 34,000 files under 1 MB); the `pinning` scenario covers the run and the refusal.
-- The engine does one thing at a time: a large upload or a 32 MiB piece of a pinned download delays another program's read of a not-downloaded file until it finishes.
-- `trash/` is never emptied yet (the 30 days are not enforced).
-- Eviction looks only at the main store, not at placed volumes.
-- Google's change feed hands out about 50 changes a page for this account, one request each, so a store that is far behind catches up slowly: 411,000 changes (a day in which another sync tool rewrote every file's time) would have taken over an hour. The engine stays usable meanwhile, since it reads one page between looks at the door, but a fresh listing is quicker past roughly 100,000 changes; the client does not switch to one by itself yet.
+- Google's change feed hands out about 50 changes a page for this account, one request each, so a store that is far behind catches up slowly: 411,000 changes (a day in which another sync tool rewrote every file's time) would have taken over an hour. The engine stays usable meanwhile, since it reads one page between looks at the door, but a fresh listing is quicker past roughly 100,000 changes ([#14](https://github.com/schiffy91/drive/issues/14)).
 - Root cannot look inside `~/Drive` (as the rclone mount behaved).
 - `drive adopt --match-times` trusts size and time. It is for a copy that cannot be read end to end; `drive verify FOLDER` is the check by contents to run afterwards, on all of it or a sample.
 - The engine keeps the whole Drive's tree in memory: about 400 MB for 400,000 entries, on the Deck too.
