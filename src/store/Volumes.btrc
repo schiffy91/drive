@@ -1,6 +1,4 @@
-import Library.FileSystem;
-import Library.Strings;
-import Library.Vector;
+import Library.System.FileSystem;
 
 import ./StoreFile.btrc;
 
@@ -18,9 +16,9 @@ class Volumes {
     // "PATH=LOCATION"; false when it is not that.
     public bool place(string declared) {
         int at = declared.indexOf("=");
-        if (at <= 0 || at + 1 >= declared.len()) { return false; }
+        if (at <= 0 || at + 1 >= declared.length) { return false; }
         self.paths.push(declared.substring(0, at));
-        self.locations.push(declared.substring(at + 1, declared.len() - at - 1));
+        self.locations.push(declared.substring(at + 1, declared.length - at - 1));
         self.devices.push("");
         return true;
     }
@@ -30,8 +28,8 @@ class Volumes {
     public bool require(string declared) {
         int at = declared.indexOf("=");
         int index = at <= 0 ? -1 : self.locations.indexOf(declared.substring(0, at));
-        if (index < 0 || at + 1 >= declared.len()) { return false; }
-        self.devices.set(index, declared.substring(at + 1, declared.len() - at - 1));
+        if (index < 0 || at + 1 >= declared.length) { return false; }
+        self.devices.set(index, declared.substring(at + 1, declared.length - at - 1));
         return true;
     }
 
@@ -43,8 +41,8 @@ class Volumes {
 
     // Which placed folder a path in the tree is, or is inside; -1 for none.
     public int holding(string path) {
-        for (int index = 0; index < self.paths.len; index++) {
-            if (path.equals(self.paths.get(index)) || path.startsWith(self.paths.get(index) + "/")) { return index; }
+        for (int index = 0; index < self.paths.length; index++) {
+            if (path == self.paths.get(index) || path.startsWith(self.paths.get(index) + "/")) { return index; }
         }
         return -1;
     }
@@ -52,7 +50,7 @@ class Volumes {
     // Whether a path in the tree is a placed folder or a folder one is under: it cannot be moved or removed here.
     public bool anchors(string path) {
         for placed in self.paths {
-            if (placed.equals(path) || placed.startsWith(path + "/")) { return true; }
+            if (placed == path || placed.startsWith(path + "/")) { return true; }
         }
         return false;
     }
@@ -60,17 +58,17 @@ class Volumes {
     // Where a path in the tree really is.
     public string real(string path) {
         int index = self.holding(path);
-        if (index >= 0) { return self.shown(index) + path.substring(self.paths.get(index).len(), path.len() - self.paths.get(index).len()); }
+        if (index >= 0) { return self.shown(index) + path.substring(self.paths.get(index).length, path.length - self.paths.get(index).length); }
         return path.isEmpty() ? self.tree() : f"{self.tree()}/{path}";
     }
 
     // The path in the tree of a real path; "" for the top.
     public string logical(string real) {
-        for (int index = 0; index < self.paths.len; index++) {
+        for (int index = 0; index < self.paths.length; index++) {
             string shown = self.shown(index);
-            if (real.equals(shown) || real.startsWith(shown + "/")) { return self.paths.get(index) + real.substring(shown.len(), real.len() - shown.len()); }
+            if (real == shown || real.startsWith(shown + "/")) { return self.paths.get(index) + real.substring(shown.length, real.length - shown.length); }
         }
-        return real.len() > self.tree().len() ? real.substring(self.tree().len() + 1, real.len() - self.tree().len() - 1) : "";
+        return real.length > self.tree().length ? real.substring(self.tree().length + 1, real.length - self.tree().length - 1) : "";
     }
 
     // The store a real path belongs to.
@@ -87,7 +85,7 @@ class Volumes {
         if (!self.devices.get(index).isEmpty() && !FileSystem.exists(self.devices.get(index))) { return false; }
         StoreFile? stand = StoreFile.open(self.stand(index));
         StoreFile? shown = StoreFile.open(self.shown(index));
-        return stand != null && shown != null && !stand.attribute("id").isEmpty() && stand.attribute("id").equals(shown.attribute("id"));
+        return stand != null && shown != null && !stand.attribute("id").isEmpty() && stand.attribute("id") == shown.attribute("id");
     }
 
     // Whether the folder is in the tree at all; until the Drive has it there is nothing to place.

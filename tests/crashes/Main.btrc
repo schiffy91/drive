@@ -1,4 +1,4 @@
-import Library.CLI;
+import Library.System.CLI;
 import testkit.Lab;
 import ../Fixture.btrc;
 
@@ -42,7 +42,7 @@ class CrashScenario {
         self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/log' | grep -q 'big\\|bytes='");
         self.machine.succeed("sleep 1; systemctl kill --signal=KILL drive-engine.service");
         self.machine.waitUntil("test -s /tmp/read.status", 60);
-        Check.that(!self.machine.succeed("cat /tmp/read.status").trim().equals("0"), "the read does not succeed");
+        Check.that(self.machine.succeed("cat /tmp/read.status").trim() != "0", "the read does not succeed");
         self.machine.succeed(f"cmp -n $(stat -c %s /tmp/read.out) /tmp/read.out {self.drive.source}/big");  // whatever arrived before the stop is real
         self.restart();
         self.machine.succeed(f"cmp {self.mount}/big.bin {self.drive.source}/big");

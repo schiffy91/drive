@@ -1,13 +1,8 @@
-import Library.Bytes;
-import Library.CLI;
-import Library.Console;
-import Library.Digest;
-import Library.HTTP;
-import Library.JSON;
-import Library.Map;
-import Library.Strings;
-import Library.Timer;
-import Library.Vector;
+import Library.System.CLI;
+import Library.System.Terminal.Console;
+import Library.Crypto.Hash;
+import Library.Net.HTTP;
+import Library.Core.Text.Strings;
 
 import ../remote/DriveFile.btrc;
 import ../remote/Timestamp.btrc;
@@ -105,7 +100,7 @@ class FakeDrive {
 
     private void fill(FakeEntry entry, Bytes content) {
         entry.content = content;
-        entry.file.size = (long long)content.length();
+        entry.file.size = (long long)content.length;
         entry.file.sha256 = SHA256.digestBytes(content);
         entry.file.revision = f"r{entry.file.version + 1LL}-{entry.file.id}";
     }
@@ -172,19 +167,19 @@ class FakeDrive {
         int named = search.indexOf("' in parents and name = '");
         if (search.startsWith("'") && named > 0 && search.endsWith("' and trashed = false")) {
             wantedParent = search.substring(1, named - 1);
-            wantedName = search.substring(named + 25, search.len() - named - 25 - 21).replace("\\'", "'").replace("\\\\", "\\");
+            wantedName = search.substring(named + 25, search.length - named - 25 - 21).replace("\\'", "'").replace("\\\\", "\\");
         }
-        while (index < self.order.len && taken < self.pageSize) {
+        while (index < self.order.length && taken < self.pageSize) {
             FakeEntry entry = self.entries.get(self.order.get(index));
             index++;
             if (entry.gone || entry.file.trashed) { continue; }
-            if (!wantedName.isEmpty() && !(entry.file.name.equals(wantedName) && entry.file.parent.equals(wantedParent))) { continue; }
+            if (!wantedName.isEmpty() && !(entry.file.name == wantedName && entry.file.parent == wantedParent)) { continue; }
             files.push(self.describe(entry));
             taken++;
         }
         JSONValue body = JSONValue.makeObject();
         body.set("files", files);
-        if (index < self.order.len) { body.set("nextPageToken", JSONValue.makeString(f"{index}")); }
+        if (index < self.order.length) { body.set("nextPageToken", JSONValue.makeString(f"{index}")); }
         return HTTPResponse.json(body.stringify());
     }
 
@@ -193,39 +188,39 @@ class FakeDrive {
         if (start < 1 || start > self.position) { return self.refuse(410, "invalid", "The page token has expired"); }
         JSONValue changes = JSONValue.makeArray();
         int index = 0;
-        while (index < self.feed.len && self.positions.get(index) < start) { index++; }
+        while (index < self.feed.length && self.positions.get(index) < start) { index++; }
         int taken = 0;
-        while (index < self.feed.len && taken < self.pageSize) {
+        while (index < self.feed.length && taken < self.pageSize) {
             FakeEntry entry = self.entries.get(self.feed.get(index));
             JSONValue change = JSONValue.makeObject();
             change.set("fileId", JSONValue.makeString(entry.file.id));
             change.set("removed", JSONValue.makeBool(entry.gone));
-            if (!entry.gone) { change.set("file", entry.file.id.equals(self.garbled) ? JSONValue.makeObject() : self.describe(entry)); }
+            if (!entry.gone) { change.set("file", entry.file.id == self.garbled ? JSONValue.makeObject() : self.describe(entry)); }
             changes.push(change);
             index++;
             taken++;
         }
         JSONValue body = JSONValue.makeObject();
         body.set("changes", changes);
-        if (index < self.feed.len) { body.set("nextPageToken", JSONValue.makeString(f"{self.positions.get(index)}")); }
+        if (index < self.feed.length) { body.set("nextPageToken", JSONValue.makeString(f"{self.positions.get(index)}")); }
         else { body.set("newStartPageToken", JSONValue.makeString(f"{self.position}")); }
         return HTTPResponse.json(body.stringify());
     }
 
     private HTTPResponse content(HTTPRequest request, FakeEntry entry) {
-        if (self.stallOn.equals("download")) {
+        if (self.stallOn == "download") {
             self.stallOn = "";
             Timer.sleepMillis(self.stallSeconds * 1000);
         }
-        long long size = (long long)entry.content.length();
+        long long size = (long long)entry.content.length;
         long long first = 0LL;
         long long last = size - 1LL;
         string range = request.header("range");
         bool partial = range.startsWith("bytes=");
         if (partial) {
-            Vector<string> ends = Strings.split(range.substring(6, range.len() - 6), "-");
+            Vector<string> ends = Strings.split(range.substring(6, range.length - 6), "-");
             first = ends.get(0).toLong();
-            if (ends.len > 1 && !ends.get(1).isEmpty() && ends.get(1).toLong() < last) { last = ends.get(1).toLong(); }
+            if (ends.length > 1 && !ends.get(1).isEmpty() && ends.get(1).toLong() < last) { last = ends.get(1).toLong(); }
         }
         if (first >= size && size > 0LL) { return self.refuse(416, "requestedRangeNotSatisfiable", "Requested range not satisfiable"); }
         if (self.shortBytes >= 0 && (long long)self.shortBytes < last - first + 1LL) {
@@ -241,10 +236,10 @@ class FakeDrive {
         FakeEntry? found = self.entry(id);
         if (found == null) { return self.missing(); }
         if (request.isGet()) {
-            if (request.queryParams().getOrDefault("alt", "").equals("media")) { return self.content(request, found); }
+            if (request.queryParams().getOrDefault("alt", "") == "media") { return self.content(request, found); }
             return HTTPResponse.json(self.describe(found).stringify());
         }
-        if (!request.method.equals("PATCH")) { return self.refuse(405, "methodNotAllowed", "Method not allowed"); }
+        if (request.method != "PATCH") { return self.refuse(405, "methodNotAllowed", "Method not allowed"); }
         Map<string, string> query = request.queryParams();
         string moved = query.getOrDefault("addParents", "");
         if (!moved.isEmpty()) {
@@ -298,7 +293,7 @@ class FakeDrive {
             int dash = range.indexOf("-");
             int slash = range.indexOf("/");
             start = range.substring(6, dash - 6).toLong();
-            total = range.substring(slash + 1, range.len() - slash - 1).toLong();
+            total = range.substring(slash + 1, range.length - slash - 1).toLong();
         } else {
             upload.received = Bytes();  // a sending without a range is the whole file, from the start
         }
@@ -335,7 +330,7 @@ class FakeDrive {
         self.changed(target);
         upload.landed = target.file.id;  // the session still answers how far it got: all the way
         upload.received = Bytes();
-        if (self.stallOn.equals("upload")) {
+        if (self.stallOn == "upload") {
             self.stallOn = "";
             Timer.sleepMillis(self.stallSeconds * 1000);
         }
@@ -365,40 +360,40 @@ class FakeDrive {
     // What a test asks of the fake itself; a real Drive has none of this.
     private HTTPResponse control(HTTPRequest request, string action) {
         Map<string, string> query = request.queryParams();
-        if (action.equals("fail")) {
+        if (action == "fail") {
             self.failures = query.getOrDefault("count", "1").toInt();
             self.failureStatus = query.getOrDefault("status", "503").toInt();
             self.retryAfter = query.getOrDefault("retry-after", "0").toInt();
-        } else if (action.equals("expire")) {
+        } else if (action == "expire") {
             self.tokens.clear();
         } else if (action == "revoke") {  // the sign-in is withdrawn; `accept` names the one taken from now on, if any
             self.refresh = query.getOrDefault("accept", "");
             self.tokens.clear();
         } else if (action == "quota") {
             self.quota = query.getOrDefault("bytes", "-1").toLong();
-        } else if (action.equals("short")) {
+        } else if (action == "short") {
             self.shortBytes = query.getOrDefault("bytes", "0").toInt();
-        } else if (action.equals("stall")) {
+        } else if (action == "stall") {
             self.stallOn = query.getOrDefault("on", "upload");
             self.stallSeconds = query.getOrDefault("seconds", "5").toInt();
-        } else if (action.equals("slow")) {
+        } else if (action == "slow") {
             self.slowMilliseconds = query.getOrDefault("milliseconds", "0").toInt();
-            self.slowUpdates = query.getOrDefault("on", "upload").equals("update");
-        } else if (action.equals("cut")) {
+            self.slowUpdates = query.getOrDefault("on", "upload") == "update";
+        } else if (action == "cut") {
             self.cutBytes = query.getOrDefault("bytes", "0").toInt();
-            self.cutThenFails = query.getOrDefault("then", "").equals("fail");  // and nothing is answered after it, until `fail?count=0`
-        } else if (action.equals("lose")) {
+            self.cutThenFails = query.getOrDefault("then", "") == "fail";  // and nothing is answered after it, until `fail?count=0`
+        } else if (action == "lose") {
             self.lost = query.getOrDefault("count", "1").toInt();
             self.lostStatus = query.getOrDefault("status", "400").toInt();
-        } else if (action.equals("forget")) {  // every upload session is gone, as after the week the Drive keeps one
+        } else if (action == "forget") {  // every upload session is gone, as after the week the Drive keeps one
             self.uploads.clear();
-        } else if (action.equals("page")) {
+        } else if (action == "page") {
             self.pageSize = query.getOrDefault("size", "1000").toInt();
-        } else if (action.equals("log")) {
+        } else if (action == "log") {
             string lines = Strings.join(self.log, "\n");
             if (query.has("clear")) { self.log.clear(); }
             return HTTPResponse.text(lines + "\n");
-        } else if (action.equals("put")) {  // another machine writes a file
+        } else if (action == "put") {  // another machine writes a file
             string parent = query.getOrDefault("parent", "root");
             if (self.entry(parent) == null) { return self.missing(); }
             FakeEntry? target = query.has("id") ? self.entry(query.get("id")) : null;
@@ -407,17 +402,17 @@ class FakeDrive {
             target.file.modified = self.clock;
             self.changed(target);
             return HTTPResponse.json(self.describe(target).stringify());
-        } else if (action.equals("delete")) {  // gone for good, as after the trash is emptied
+        } else if (action == "delete") {  // gone for good, as after the trash is emptied
             FakeEntry? target = self.entry(query.getOrDefault("id", ""));
             if (target == null) { return self.missing(); }
             target.gone = true;
             self.changed(target);
-        } else if (action.equals("garble")) {  // the feed reports this entry changed, with a file nobody can read
+        } else if (action == "garble") {  // the feed reports this entry changed, with a file nobody can read
             FakeEntry? target = self.entry(query.getOrDefault("id", ""));
             if (target == null) { return self.missing(); }
             self.garbled = target.file.id;
             self.changed(target);
-        } else if (action.equals("dump")) {
+        } else if (action == "dump") {
             JSONValue all = JSONValue.makeArray();
             for id in self.order {
                 FakeEntry entry = self.entries.get(id);
@@ -433,10 +428,10 @@ class FakeDrive {
     private HTTPResponse answer(HTTPRequest request) {
         if (!request.valid) { return HTTPResponse.error(400, "bad request\n"); }
         string path = request.path;
-        if (path.startsWith("/__control/")) { return self.control(request, path.substring(11, path.len() - 11)); }
+        if (path.startsWith("/__control/")) { return self.control(request, path.substring(11, path.length - 11)); }
         string range = request.header("range");
         self.log.push(range.isEmpty() ? f"{request.method} {path}" : f"{request.method} {path} {range}");
-        if (path.equals("/token")) { return self.token(request); }
+        if (path == "/token") { return self.token(request); }
         if (self.failures > 0) {
             self.failures--;
             HTTPResponse refused = self.refuse(self.failureStatus, self.failureStatus == 403 ? "userRateLimitExceeded" : "backendError", "The fake was told to fail");
@@ -444,17 +439,17 @@ class FakeDrive {
             return refused;
         }
         string bearer = request.header("authorization");
-        if (!bearer.startsWith("Bearer ") || !self.tokens.contains(bearer.substring(7, bearer.len() - 7))) { return self.refuse(401, "authError", "Invalid Credentials"); }
+        if (!bearer.startsWith("Bearer ") || !self.tokens.contains(bearer.substring(7, bearer.length - 7))) { return self.refuse(401, "authError", "Invalid Credentials"); }
         string files = "/drive/v3/files";
         string uploads = "/upload/drive/v3/files";
-        if (path.equals(files)) { return request.isGet() ? self.list(request) : self.make(request); }
-        if (path.equals(f"{files}/root")) { return HTTPResponse.json("{\"id\":\"root\"}"); }
-        if (path.startsWith(f"{files}/")) { return self.file(request, HTTPUrl.decode(path.substring(files.len() + 1, path.len() - files.len() - 1))); }
-        if (path.equals("/drive/v3/changes/startPageToken")) { return HTTPResponse.json(f"{{\"startPageToken\":\"{self.position}\"}}"); }
-        if (path.equals("/drive/v3/changes")) { return self.changes(request); }
-        if (path.equals(uploads)) { return self.openUpload(request, ""); }
-        if (path.startsWith(f"{uploads}/")) { return self.openUpload(request, HTTPUrl.decode(path.substring(uploads.len() + 1, path.len() - uploads.len() - 1))); }
-        if (path.startsWith("/upload/session/")) { return self.finishUpload(request, path.substring(16, path.len() - 16)); }
+        if (path == files) { return request.isGet() ? self.list(request) : self.make(request); }
+        if (path == f"{files}/root") { return HTTPResponse.json("{\"id\":\"root\"}"); }
+        if (path.startsWith(f"{files}/")) { return self.file(request, HTTPUrl.decode(path.substring(files.length + 1, path.length - files.length - 1))); }
+        if (path == "/drive/v3/changes/startPageToken") { return HTTPResponse.json(f"{{\"startPageToken\":\"{self.position}\"}}"); }
+        if (path == "/drive/v3/changes") { return self.changes(request); }
+        if (path == uploads) { return self.openUpload(request, ""); }
+        if (path.startsWith(f"{uploads}/")) { return self.openUpload(request, HTTPUrl.decode(path.substring(uploads.length + 1, path.length - uploads.length - 1))); }
+        if (path.startsWith("/upload/session/")) { return self.finishUpload(request, path.substring(16, path.length - 16)); }
         return self.missing();
     }
 

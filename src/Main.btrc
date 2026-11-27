@@ -1,16 +1,13 @@
-import Library.CLI;
-import Library.Console;
-import Library.IO;
-import Library.Platform;
-import Library.Vector;
-import Library.Strings;
-import Library.Process;
-import Library.Map;
-import Library.Timer;
+import Library.System.CLI;
+import Library.System.Terminal.Console;
+import Library.System.FileSystem.IO;
+import Library.System.Platform;
+import Library.Core.Text.Strings;
+import Library.System.Process;
 
-import Library.FileSystem;
-import Library.FileSystem.IUserspaceFileSystem;
-import Library.FileSystem.Userspace;
+import Library.System.FileSystem;
+import Library.System.FUSE.IUserspaceFileSystem;
+import Library.System.FUSE.Userspace;
 
 import ./auth/Login.btrc;
 import ./door/Channel.btrc;
@@ -55,11 +52,11 @@ class Drive {
         DriveApi api = Drive.api(options);
         string what = options.operand(1, "root");
         long long started = MonotonicClock.milliseconds();
-        if (what.equals("root")) {
+        if (what == "root") {
             string? root = api.rootId();
             if (root == null) { throw f"Cannot reach the Drive: {Drive.why(api)}"; }
             Console.log(f"root folder {root}");
-        } else if (what.equals("list")) {
+        } else if (what == "list") {
             int pages = options.option("--pages", "0").toInt();
             int files = 0;
             int folders = 0;
@@ -85,12 +82,12 @@ class Drive {
                 if (token.isEmpty()) { break; }
             }
             Console.log(f"{read} pages: {files} files ({bytes} bytes), {folders} folders, {documents} Google documents, {orphans} outside the tree{token.isEmpty() ? "" : ", more to read"}");
-        } else if (what.equals("changes")) {
+        } else if (what == "changes") {
             string? start = options.has("--from") ? options.option("--from", "") : api.startToken();
             if (start == null) { throw f"The change feed gave no position: {Drive.why(api)}"; }
             DriveChanges? page = api.changes(start);
             if (page == null) { throw f"The change feed stopped: {Drive.why(api)}"; }
-            Console.log(f"from {start}: {page.changes.len} changes, resume at {page.resume.isEmpty() ? page.next : page.resume}");
+            Console.log(f"from {start}: {page.changes.length} changes, resume at {page.resume.isEmpty() ? page.next : page.resume}");
         } else {
             throw "usage: drive remote root|list [--pages N]|changes [--from POSITION]";
         }
@@ -207,15 +204,15 @@ class Drive {
         string project = options.option("--project", credentials.clientId.substring(0, credentials.clientId.indexOf("-")));
         Push push = Push(api, project, options.option("--machine", Drive.machine()));
         string what = options.operand(1, "");
-        if (what.equals("prepare")) {
+        if (what == "prepare") {
             push.prepare();
-        } else if (what.equals("watch")) {
+        } else if (what == "watch") {
             string? root = options.has("--folder") ? options.option("--folder", "") : api.rootId();
             if (root == null) { throw f"Cannot find the folder to watch: {Drive.why(api)}"; }
             Console.log(push.watch(root));
-        } else if (what.equals("watch-all")) {
+        } else if (what == "watch-all") {
             Console.log(f"{push.watchAll()} folders watched");
-        } else if (what.equals("listen")) {  // wait for events and tell the engine; renew the watches now and then
+        } else if (what == "listen") {  // wait for events and tell the engine; renew the watches now and then
             long long renew = 0LL;
             while (true) {
                 if (MonotonicClock.milliseconds() >= renew) {
@@ -231,9 +228,9 @@ class Drive {
                     if (engine != null) { engine.send("changed"); }
                 }
             }
-        } else if (what.equals("watching")) {
+        } else if (what == "watching") {
             Console.log(push.watching());
-        } else if (what.equals("pull")) {
+        } else if (what == "pull") {
             long long until = MonotonicClock.milliseconds() + options.option("--seconds", "60").toLong() * 1000LL;
             int total = 0;
             while (MonotonicClock.milliseconds() < until) {
@@ -294,7 +291,7 @@ class Drive {
     }
 
     class string padded(string text, int width, bool right = false) {
-        string gap = width > text.len() ? " ".repeat(width - text.len()) : "";
+        string gap = width > text.length ? " ".repeat(width - text.length) : "";
         return right ? gap + text : text + gap;
     }
 
@@ -307,17 +304,17 @@ class Drive {
         string answer = Drive.asked(options, "held", 300);  // the engine reads the Drive's change feed on to its end
         if (!answer.startsWith("ok")) { throw answer.isEmpty() ? "The engine did not answer in time" : answer; }
         Vector<HeldEntry> entries = HeldList.read(Drive.runtime(options));
-        if (entries.len == 0) {
+        if (entries.length == 0) {
             Console.log("No deletions are waiting.");
             return;
         }
         int widest = 4;
         for entry in entries {
-            if (entry.path.len() > widest) { widest = entry.path.len(); }
+            if (entry.path.length > widest) { widest = entry.path.length; }
         }
         Console.log(Drive.row("path", widest, "modified", "now modified", "size", "now size", "deleted"));
-        for entry in entries { Console.log(Drive.row(entry.path, widest, entry.wasWhen(), entry.nowWhen(), entry.wasHolds(), entry.nowHolds(), entry.source.equals("here") ? "here" : "on the Drive")); }
-        Console.log(f"{entries.len} waiting; `drive resume` lets them through, `drive keep` puts back what was deleted here.");
+        for entry in entries { Console.log(Drive.row(entry.path, widest, entry.wasWhen(), entry.nowWhen(), entry.wasHolds(), entry.nowHolds(), entry.source == "here" ? "here" : "on the Drive")); }
+        Console.log(f"{entries.length} waiting; `drive resume` lets them through, `drive keep` puts back what was deleted here.");
     }
 
     // Put back what was deleted here and is waiting: the opposite of `drive resume` for those.
@@ -327,7 +324,7 @@ class Drive {
             Console.log(answer.isEmpty() ? "The engine did not answer." : answer);
             return;
         }
-        Console.log(f"{answer.substring(3, answer.len() - 3)} entries are coming back from the Drive; nothing was deleted there.");
+        Console.log(f"{answer.substring(3, answer.length - 3)} entries are coming back from the Drive; nothing was deleted there.");
     }
 
     class string asked(CLICommandLine options, string message, int seconds) {
@@ -341,22 +338,22 @@ class Drive {
     class string treePath(CLICommandLine options, string given) {
         string mount = options.option("--mount", Environment.get("DRIVE_MOUNT", Environment.get("HOME", "") + "/Drive"));
         string path = given;
-        while (path.len() > 1 && path.endsWith("/")) { path = path.substring(0, path.len() - 1); }
-        if (path.equals(mount)) { return ""; }
-        if (path.startsWith(mount + "/")) { return path.substring(mount.len() + 1, path.len() - mount.len() - 1); }
+        while (path.length > 1 && path.endsWith("/")) { path = path.substring(0, path.length - 1); }
+        if (path == mount) { return ""; }
+        if (path.startsWith(mount + "/")) { return path.substring(mount.length + 1, path.length - mount.length - 1); }
         return path;
     }
 
     class void pin(CLICommandLine options, string command) {
         string path = Drive.treePath(options, options.operand(1, ""));
         if (path.isEmpty()) { throw f"usage: drive {command} FOLDER   (its path in the Drive, or under the mount)"; }
-        string answer = Drive.asked(options, f"{command}\t{path}", command.equals("place") ? 3600 : 60);
-        if (!answer.equals("ok")) { throw answer; }
-        Console.log(command.equals("pin") ? f"{path} is kept downloaded" : command.equals("unpin") ? f"{path} is no longer kept downloaded" : f"{path} is on its volume");
+        string answer = Drive.asked(options, f"{command}\t{path}", command == "place" ? 3600 : 60);
+        if (answer != "ok") { throw answer; }
+        Console.log(command == "pin" ? f"{path} is kept downloaded" : command == "unpin" ? f"{path} is no longer kept downloaded" : f"{path} is on its volume");
     }
 
     class void adoptBatch(CLICommandLine options, string source, string target, Vector<string> batch, Vector<int> counts, Vector<string> left) {
-        if (batch.len == 0) { return; }
+        if (batch.length == 0) { return; }
         Map<string, string> sums = {};
         if (options.has("--match-times")) {  // no reading: size and time decide
             for relative in batch { sums.put(f"{source}/{relative}", "time"); }
@@ -365,7 +362,7 @@ class Drive {
             for relative in batch { arguments.push(f"{source}/{relative}"); }
             ExecResult summed = ChildProcess.run("sha256sum", arguments, timeoutMilliseconds=86400000);
             for line in Strings.split(summed.out, "\n") {
-                if (line.len() > 66 && !line.startsWith("\\")) { sums.put(line.substring(66, line.len() - 66), line.substring(0, 64)); }
+                if (line.length > 66 && !line.startsWith("\\")) { sums.put(line.substring(66, line.length - 66), line.substring(0, 64)); }
             }
         }
         for relative in batch {
@@ -377,13 +374,13 @@ class Drive {
                 continue;
             }
             string answer = Drive.asked(options, f"{options.has("--check") ? "probe" : "take"}\t{sums.get(full)}\t{full}\t{logical}", 3600);
-            if (answer.equals("unknown") && options.has("--upload-new")) { answer = Drive.asked(options, f"bring\t{full}\t{logical}", 3600); }
-            if (answer.equals("adopted") || answer.equals("same")) { counts.set(0, counts.get(0) + 1); }
-            else if (answer.equals("added")) { counts.set(1, counts.get(1) + 1); }
-            else if (answer.equals("here")) { counts.set(2, counts.get(2) + 1); }
+            if (answer == "unknown" && options.has("--upload-new")) { answer = Drive.asked(options, f"bring\t{full}\t{logical}", 3600); }
+            if (answer == "adopted" || answer == "same") { counts.set(0, counts.get(0) + 1); }
+            else if (answer == "added") { counts.set(1, counts.get(1) + 1); }
+            else if (answer == "here") { counts.set(2, counts.get(2) + 1); }
             else {
-                counts.set(answer.equals("different") ? 3 : 4, counts.get(answer.equals("different") ? 3 : 4) + 1);
-                left.push(f"{answer.equals("different") ? "differs from the Drive" : answer.equals("unknown") ? "not in the Drive" : answer}: {full}");
+                counts.set(answer == "different" ? 3 : 4, counts.get(answer == "different" ? 3 : 4) + 1);
+                left.push(f"{answer == "different" ? "differs from the Drive" : answer == "unknown" ? "not in the Drive" : answer}: {full}");
             }
         }
         batch.clear();
@@ -399,7 +396,7 @@ class Drive {
                 continue;
             }
             batch.push(child);
-            if (batch.len >= 64) { Drive.adoptBatch(options, source, target, batch, counts, left); }
+            if (batch.length >= 64) { Drive.adoptBatch(options, source, target, batch, counts, left); }
         }
     }
 
@@ -408,7 +405,7 @@ class Drive {
         string source = options.operand(1, "");
         string target = Drive.treePath(options, options.operand(2, ""));
         if (source.isEmpty() || !FileSystem.isDir(source) || options.operand(2, "").isEmpty()) { throw "usage: drive adopt LOCAL-FOLDER DRIVE-FOLDER [--upload-new | --check] [--match-times]"; }
-        while (source.len() > 1 && source.endsWith("/")) { source = source.substring(0, source.len() - 1); }
+        while (source.length > 1 && source.endsWith("/")) { source = source.substring(0, source.length - 1); }
         Vector<int> counts = [0, 0, 0, 0, 0];
         Vector<string> left = [];
         Vector<string> batch = [];
@@ -437,7 +434,7 @@ class Drive {
             if (FileSystem.isSymlink(f"{mount}/{child}")) { continue; }
             if (FileSystem.isDir(f"{mount}/{child}")) { Drive.auditBelow(options, mount, child, batch, counts); }
             else { batch.push(child); }
-            if (batch.len >= 64) { Drive.auditBatch(options, mount, batch, counts); }
+            if (batch.length >= 64) { Drive.auditBatch(options, mount, batch, counts); }
         }
     }
 
@@ -447,7 +444,7 @@ class Drive {
         Map<string, string> expected = {};
         for relative in batch {
             Vector<string> known = Strings.split(Drive.asked(options, f"expect\t{relative}", 60), " ");
-            if (known.len != 2 || !known.get(1).equals("local") || known.get(0).isEmpty()) {  // not downloaded, changed here, or nothing to compare with
+            if (known.length != 2 || known.get(1) != "local" || known.get(0).isEmpty()) {  // not downloaded, changed here, or nothing to compare with
                 counts.set(2, counts.get(2) + 1);
                 continue;
             }
@@ -455,13 +452,13 @@ class Drive {
             arguments.push(f"{mount}/{relative}");
         }
         batch.clear();
-        if (arguments.len == 1) { return; }
+        if (arguments.length == 1) { return; }
         ExecResult summed = ChildProcess.run("sha256sum", arguments, timeoutMilliseconds=86400000);
         for line in Strings.split(summed.out, "\n") {
-            if (line.len() <= 66 || line.startsWith("\\")) { continue; }
-            string path = line.substring(66, line.len() - 66);
+            if (line.length <= 66 || line.startsWith("\\")) { continue; }
+            string path = line.substring(66, line.length - 66);
             if (!expected.has(path)) { continue; }
-            if (expected.get(path).equals(line.substring(0, 64))) { counts.set(0, counts.get(0) + 1); }
+            if (expected.get(path) == line.substring(0, 64)) { counts.set(0, counts.get(0) + 1); }
             else {
                 counts.set(1, counts.get(1) + 1);
                 Console.log(f"differs from the Drive: {path}");
@@ -500,25 +497,25 @@ class Drive {
     class int run(CLIArgs args) {
         CLICommandLine options = CLICommandLine.parseFrom(args, 0);
         string command = options.operand(0, "help");
-        if (command.equals("remote")) { Drive.remote(options); }
-        else if (command.equals("door")) { Drive.door(options); }
-        else if (command.equals("engine")) { Drive.engine(options); }
-        else if (command.equals("mirror")) { Drive.mirror(options); }
-        else if (command.equals("readers")) { Drive.readers(options); }
-        else if (command.equals("auth")) { Drive.auth(options); }
-        else if (command.equals("push")) { Drive.push(options); }
-        else if (command.equals("status")) { Drive.status(options); }
-        else if (command.equals("progress")) { Drive.ask(options, "progress"); }  // the same, one fact to a line
-        else if (command.equals("usage")) { Drive.usage(options); }
-        else if (command.equals("resume")) { Drive.ask(options, "resume"); }
-        else if (command.equals("keep")) { Drive.putBack(options); }  // the no to held deletions made here: they come back
-        else if (command.equals("held")) { Drive.held(options); }  // what the delete brake is holding
-        else if (command.equals("pin") || command.equals("unpin") || command.equals("place")) { Drive.pin(options, command); }
-        else if (command.equals("pins")) { Drive.ask(options, "pins"); }
-        else if (command.equals("pause") || command.equals("unpause")) { Drive.ask(options, command); }  // hold or let go the downloading of pinned folders
-        else if (command.equals("evict")) { Drive.ask(options, "evict"); }
-        else if (command.equals("verify")) { Drive.verify(options); }
-        else if (command.equals("adopt")) { Drive.adopt(options); }
+        if (command == "remote") { Drive.remote(options); }
+        else if (command == "door") { Drive.door(options); }
+        else if (command == "engine") { Drive.engine(options); }
+        else if (command == "mirror") { Drive.mirror(options); }
+        else if (command == "readers") { Drive.readers(options); }
+        else if (command == "auth") { Drive.auth(options); }
+        else if (command == "push") { Drive.push(options); }
+        else if (command == "status") { Drive.status(options); }
+        else if (command == "progress") { Drive.ask(options, "progress"); }  // the same, one fact to a line
+        else if (command == "usage") { Drive.usage(options); }
+        else if (command == "resume") { Drive.ask(options, "resume"); }
+        else if (command == "keep") { Drive.putBack(options); }  // the no to held deletions made here: they come back
+        else if (command == "held") { Drive.held(options); }  // what the delete brake is holding
+        else if (command == "pin" || command == "unpin" || command == "place") { Drive.pin(options, command); }
+        else if (command == "pins") { Drive.ask(options, "pins"); }
+        else if (command == "pause" || command == "unpause") { Drive.ask(options, command); }  // hold or let go the downloading of pinned folders
+        else if (command == "evict") { Drive.ask(options, "evict"); }
+        else if (command == "verify") { Drive.verify(options); }
+        else if (command == "adopt") { Drive.adopt(options); }
         else { Console.log("usage: drive door|engine|remote ... [--credentials FILE | --rclone FILE [--remote NAME]] [--api URL]"); }
         return 0;
     }

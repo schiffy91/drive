@@ -1,4 +1,4 @@
-import Library.CLI;
+import Library.System.CLI;
 import testkit.Lab;
 import ../Fixture.btrc;
 
@@ -154,7 +154,7 @@ class PinningScenario {
     private void verified() {
         print("A damaged index of ids is put right from the tree");
         string id = self.drive.id("Pinned/p2.bin");
-        string bucket = id.substring(id.len() - 2, 2);
+        string bucket = id.substring(id.length - 2, 2);
         self.machine.succeed(f"rm {self.drive.store}/ids/{bucket}/{id} && mkdir -p {self.drive.store}/ids/zz && echo stray > {self.drive.store}/ids/zz/nobody");
         string report = self.drive.drive("verify");
         Check.that(report.contains(" 1 id names repaired, 1 stray id names removed"), f"the missing name is made again and the stray one removed: {report}");

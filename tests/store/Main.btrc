@@ -1,4 +1,4 @@
-import Library.CLI;
+import Library.System.CLI;
 import testkit.Lab;
 
 // The store keeps its facts in extended attributes and sparse files, which a build sandbox refuses, so a VM runs its contract.

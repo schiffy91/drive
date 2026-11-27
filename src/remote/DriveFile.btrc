@@ -1,5 +1,3 @@
-import Library.JSON;
-import Library.Vector;
 
 import ./Timestamp.btrc;
 
@@ -19,7 +17,7 @@ class DriveFile {  // one entry of the Drive, as the API describes it
 
     class string folderType() { return "application/vnd.google-apps.folder"; }
 
-    public bool isFolder() { return self.mimeType.equals(DriveFile.folderType()); }
+    public bool isFolder() { return self.mimeType == DriveFile.folderType(); }
 
     public bool isDocument() { return !self.isFolder() && self.mimeType.startsWith("application/vnd.google-apps."); }  // Docs, Sheets: no bytes to fetch
 

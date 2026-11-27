@@ -1,4 +1,4 @@
-import Library.CLI;
+import Library.System.CLI;
 import testkit.Lab;
 
 // The read-only client on a real kernel: a mount whose files arrive as they are read, and what happens when its parts stop.
@@ -100,7 +100,7 @@ class DoorScenario {
 
     private void doorGone() {
         print("Without the door, a file that is not downloaded cannot be read at all");
-        Check.that(self.machine.succeed(f"head -c 16 {self.store}/tree/Media/third.bin | od -An -tx1 | tr -d ' \\n'").equals("00000000000000000000000000000000"), "the file in the store really is empty: read behind the door it would be zeros");
+        Check.that(self.machine.succeed(f"head -c 16 {self.store}/tree/Media/third.bin | od -An -tx1 | tr -d ' \\n'") == "00000000000000000000000000000000", "the file in the store really is empty: read behind the door it would be zeros");
         self.stop("drive-door");
         self.machine.succeed(f"head -c 16 {self.mount}/Media/third.bin > /tmp/behind 2> /tmp/behind.error || true; test ! -s /tmp/behind");
         Check.that(self.machine.succeed("cat /tmp/behind.error").contains("Transport endpoint is not connected"), "the read fails; it does not return zeros");

@@ -1,4 +1,4 @@
-import Library.CLI;
+import Library.System.CLI;
 import testkit.Framebuffer;
 import testkit.Lab;
 import ../Fixture.btrc;

@@ -1,6 +1,5 @@
-import Library.FileSystem;
-import Library.Strings;
-import Library.Vector;
+import Library.System.FileSystem;
+import Library.Core.Text.Strings;
 
 import ../store/StoreFile.btrc;
 import ./Progress.btrc;
@@ -20,7 +19,7 @@ class HeldEntry {
 
     class HeldEntry? parse(string text) {
         Vector<string> fields = Strings.split(text, "\t");
-        if (fields.len < 7) { return null; }
+        if (fields.length < 7) { return null; }
         HeldEntry entry = HeldEntry();
         entry.source = fields.get(0);
         entry.wasModified = fields.get(1).toLong();
@@ -65,6 +64,6 @@ class HeldList {
     class string text(Vector<HeldEntry> entries) {
         Vector<string> lines = [];
         for entry in entries { lines.push(entry.line()); }
-        return lines.len == 0 ? "" : Strings.join(lines, "\n") + "\n";
+        return lines.length == 0 ? "" : Strings.join(lines, "\n") + "\n";
     }
 }

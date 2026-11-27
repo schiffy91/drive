@@ -1,8 +1,5 @@
-import Library.CLI;
-import Library.FileSystem;
-import Library.JSON;
-import Library.Strings;
-import Library.Vector;
+import Library.System.CLI;
+import Library.System.FileSystem;
 
 import testkit.Check;
 import ../../src/engine/Mirror.btrc;
@@ -52,7 +49,7 @@ class StoreContract {
     private void placeholder(string path, long long size, string what) {
         StoreFile held = self.opened(path);
         // On ext4 the attributes take a block of their own, so "no data" is asked of the file's extents, not of its block count.
-        Check.that(held.size() == size && held.firstPresent(0LL) == size && held.attribute("state").equals("cloud") && !held.complete(), f"{what} (size {held.size()}, data from {held.firstPresent(0LL)}, state '{held.attribute("state")}')");
+        Check.that(held.size() == size && held.firstPresent(0LL) == size && held.attribute("state") == "cloud" && !held.complete(), f"{what} (size {held.size()}, data from {held.firstPresent(0LL)}, state '{held.attribute("state")}')");
     }
 
     public void run() {
@@ -76,10 +73,10 @@ class StoreContract {
         self.placeholder(tree + "/Documents/notes (2).txt", 30LL, "the second gets a number");
         self.placeholder(tree + "/a∕b", 25LL, "a slash in a name becomes a look-alike");
         StoreFile empty = self.opened(tree + "/empty.txt");
-        Check.that(empty.size() == 0LL && empty.attribute("state").equals("local"), "an empty file has nothing to download");
+        Check.that(empty.size() == 0LL && empty.attribute("state") == "local", "an empty file has nothing to download");
         Check.that(FileSystem.readText(tree + "/Budget.gdoc").contains("https://drive.google.com/open?id="), "a Google document is a link to it");
         StoreFile listed = self.opened(tree + "/Documents/Taxes/2025.pdf");
-        Check.that(listed.attribute("id").equals(report) && listed.attribute("parent").equals(taxes) && listed.attribute("name").equals("2025.pdf") && !listed.attribute("revision").isEmpty(), "each file carries its Drive id, folder, name and revision");
+        Check.that(listed.attribute("id") == report && listed.attribute("parent") == taxes && listed.attribute("name") == "2025.pdf" && !listed.attribute("revision").isEmpty(), "each file carries its Drive id, folder, name and revision");
         Check.equal(store.filePath(report), tree + "/Documents/Taxes/2025.pdf", "a file is found by its Drive id");
         StoreFile? byId = store.file(report);
         Check.that(byId != null && byId.number() == listed.number(), "the id name is the same file, not a copy");
@@ -107,7 +104,7 @@ class StoreContract {
 
         Store again = Store(self.scratch + "/store");
         again.scan();
-        Check.that(again.folderCount() == store.folderCount() && again.folderPath(moved).equals(tree + "/Archive") && again.filePath(report).equals(tree + "/Archive/final.pdf"), "after a restart the store finds its folders and files again");
+        Check.that(again.folderCount() == store.folderCount() && again.folderPath(moved) == tree + "/Archive" && again.filePath(report) == tree + "/Archive/final.pdf", "after a restart the store finds its folders and files again");
         Check.that(Mirror(self.api, again).follow() && again.changed == 0, "and carries on from the recorded position");
     }
 

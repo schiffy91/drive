@@ -1,4 +1,4 @@
-import Library.CLI;
+import Library.System.CLI;
 import testkit.Framebuffer;
 import testkit.Lab;
 import ../Fixture.btrc;
@@ -84,7 +84,7 @@ class TrayScenario {
 
         print("All of it here");
         self.shows("synced", "Up to date", "back to the mark alone");
-        Check.that(self.drive.state("Kept/film4.bin").trim().equals("local"), "and the files are on this machine");
+        Check.that(self.drive.state("Kept/film4.bin").trim() == "local", "and the files are on this machine");
         self.machine.waitUntil("test -s /run/user/1000/drive-usage");
         Check.that(self.machine.succeed("cat /run/user/1000/drive-usage").contains("pin\there\t4\t4000000\t4000000\t"), "the kept folder was measured once things had settled: four files, four megabytes, all here");
 
@@ -113,7 +113,7 @@ class TrayScenario {
         print("Escape closes it, and the program ends");
         self.machine.sendKey("esc");
         self.machine.waitUntil("! pgrep -x .drive-status-w && ! pgrep -x drive-status", 30);
-        Check.that(self.machine.succeed("journalctl --no-pager | grep -c -E 'drive-status.*(dumped core|terminated abnormally)' || true").trim().equals("0"), "without a crash");
+        Check.that(self.machine.succeed("journalctl --no-pager | grep -c -E 'drive-status.*(dumped core|terminated abnormally)' || true").trim() == "0", "without a crash");
 
         print("Many deletions at once wait for a yes: the tray says so and the window lists them");
         self.drive.control(f"delete?id={self.drive.id("Archive")}");  // one change that takes six entries with it
@@ -129,7 +129,7 @@ class TrayScenario {
             throw error;
         }
         Check.that(self.drive.drive("held").contains("Archive/"), "`drive held` lists the same entry");
-        Check.that(self.machine.succeed(f"ls {self.drive.mount}/Archive | wc -l").trim().equals("5"), "and nothing has been deleted here");
+        Check.that(self.machine.succeed(f"ls {self.drive.mount}/Archive | wc -l").trim() == "5", "and nothing has been deleted here");
         self.drive.drive("resume");
         screen.waitForText("The deletions went through", self.lab.artifact("status-through.ppm"), 90);
         self.machine.waitUntil(f"! test -e {self.drive.mount}/Archive", 30);

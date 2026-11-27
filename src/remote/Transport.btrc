@@ -1,8 +1,6 @@
-import Library.FileSystem;
-import Library.Map;
-import Library.Process;
-import Library.Strings;
-import Library.Vector;
+import Library.System.FileSystem;
+import Library.System.Process;
+import Library.Core.Text.Strings;
 
 class TransportResponse {
     public int status = 0;  // 0: no answer, see error
@@ -72,7 +70,7 @@ class Transport {  // one curl process per request
             string text = line.trim();
             if (text.startsWith("HTTP/")) { response.headers.clear(); }  // keep the last answer's headers
             int colon = text.indexOf(":");
-            if (colon > 0) { response.headers.put(text.substring(0, colon).toLower(), text.substring(colon + 1, text.len() - colon - 1).trim()); }
+            if (colon > 0) { response.headers.put(text.substring(0, colon).toLower(), text.substring(colon + 1, text.length - colon - 1).trim()); }
         }
         if (keepBody && FileSystem.exists(bodyFile)) { response.body = FileSystem.readText(bodyFile); }
         FileSystem.removeIfExists(request);
@@ -90,7 +88,7 @@ class Transport {  // one curl process per request
         arguments.push(Strings.fromInt(self.timeoutSeconds));
         arguments.push("--output");
         arguments.push(bodyFile);
-        if (!body.isEmpty() || method.equals("POST") || method.equals("PATCH") || method.equals("PUT")) {
+        if (!body.isEmpty() || method == "POST" || method == "PATCH" || method == "PUT") {
             arguments.push("--data-binary");
             arguments.push("@-");
         }
@@ -115,7 +113,7 @@ class Transport {  // one curl process per request
     // Several whole files at once, over one connection where the server allows it. The status of each, in the
     // order given; 0 for one that got no answer. A file is only to be trusted when its status says so.
     public Vector<int> downloadSeveral(Vector<string> urls, Vector<string> headers, Vector<string> paths) {
-        Vector<string> arguments = ["-sS", "--proto", "=http,https", "--parallel", "--parallel-max", Strings.fromInt(urls.len), "--write-out", "%{http_code} %{filename_effective}\n", "--speed-limit", "1", "--speed-time", Strings.fromInt(self.stallSeconds)];
+        Vector<string> arguments = ["-sS", "--proto", "=http,https", "--parallel", "--parallel-max", Strings.fromInt(urls.length), "--write-out", "%{http_code} %{filename_effective}\n", "--speed-limit", "1", "--speed-time", Strings.fromInt(self.stallSeconds)];
         string request = self.sealed(urls, headers);
         arguments.push("--config");
         arguments.push(request);
@@ -128,7 +126,7 @@ class Transport {  // one curl process per request
         Map<string, int> answered = {};
         for line in Strings.split(ran.stdout(), "\n") {
             int space = line.indexOf(" ");
-            if (space > 0) { answered.put(line.substring(space + 1, line.len() - space - 1).trim(), line.substring(0, space).toInt()); }
+            if (space > 0) { answered.put(line.substring(space + 1, line.length - space - 1).trim(), line.substring(0, space).toInt()); }
         }
         Vector<int> statuses = [];
         for path in paths { statuses.push(answered.getOrDefault(path, 0)); }

@@ -1,11 +1,7 @@
-import Library.Bytes;
-import Library.FileSystem;
-import Library.IO;
-import Library.JSON;
-import Library.Map;
-import Library.Process;
-import Library.Strings;
-import Library.Vector;
+import Library.System.FileSystem;
+import Library.System.FileSystem.IO;
+import Library.System.Process;
+import Library.Core.Text.Strings;
 
 import ../remote/DriveFile.btrc;
 import ./Format.btrc;
@@ -44,7 +40,7 @@ class Store {
     // What was put on other volumes reaches their disks before anything records that it was done. A card can
     // be pulled at any moment; the position in the change feed must never be ahead of what the card holds.
     public void secure() {
-        for (int index = 0; index < self.volumes.locations.len; index++) {
+        for (int index = 0; index < self.volumes.locations.length; index++) {
             if (self.attached.get(index)) { StorePaths.syncVolume(self.volumes.locations.get(index)); }
         }
     }
@@ -66,13 +62,13 @@ class Store {
     }
 
     private string linkIn(string home, string id) {
-        string bucket = id.len() >= 2 ? id.substring(id.len() - 2, 2) : "__";
+        string bucket = id.length >= 2 ? id.substring(id.length - 2, 2) : "__";
         return f"{home}/ids/{bucket}/{id}";
     }
 
     // A file's id name: in the store of the volume the file is on.
     private string linkPath(string id) {
-        for (int index = 0; index < self.volumes.locations.len; index++) {
+        for (int index = 0; index < self.volumes.locations.length; index++) {
             string link = self.linkIn(self.volumes.locations.get(index), id);
             if (self.attached.get(index) && FileSystem.exists(link)) { return link; }
         }
@@ -89,7 +85,7 @@ class Store {
     // The folders whose volume is not here. While there are any, what the Drive says of them cannot be applied.
     public Vector<string> missing() {
         Vector<string> result = [];
-        for (int index = 0; index < self.volumes.paths.len; index++) {
+        for (int index = 0; index < self.volumes.paths.length; index++) {
             if (!self.attached.get(index) && self.volumes.declared(index)) { result.push(self.volumes.paths.get(index)); }
         }
         return result;
@@ -98,7 +94,7 @@ class Store {
     private void detach(int index) {
         string shown = self.volumes.shown(index);
         for id in self.folders.keys() {
-            if (self.folders.get(id).equals(shown) || self.folders.get(id).startsWith(shown + "/")) { self.folders.remove(id); }
+            if (self.folders.get(id) == shown || self.folders.get(id).startsWith(shown + "/")) { self.folders.remove(id); }
         }
         self.attached.set(index, false);
     }
@@ -106,7 +102,7 @@ class Store {
     // Notice volumes that came or went. True when something changed.
     public bool attend() {
         bool different = false;
-        for (int index = 0; index < self.volumes.paths.len; index++) {
+        for (int index = 0; index < self.volumes.paths.length; index++) {
             bool present = self.volumes.present(index);
             if (present == self.attached.get(index)) { continue; }
             different = true;
@@ -137,15 +133,15 @@ class Store {
 
     // What stands in the main tree for a folder: itself, or the stand-in of a folder kept elsewhere.
     private string standing(string path) {
-        for (int index = 0; index < self.volumes.paths.len; index++) {
-            if (path.equals(self.volumes.shown(index))) { return self.volumes.stand(index); }
+        for (int index = 0; index < self.volumes.paths.length; index++) {
+            if (path == self.volumes.shown(index)) { return self.volumes.stand(index); }
         }
         return path;
     }
 
     private int files = 0;  // files with an id name, as far as this run has seen
 
-    public int entryCount() { return self.folders.size() + self.files; }
+    public int entryCount() { return self.folders.length + self.files; }
 
     // Take an entry that was made here as the Drive's `file`: it now carries the Drive's facts.
     public void adopt(string path, DriveFile file, string local) {
@@ -174,7 +170,7 @@ class Store {
     public bool absorb(string id) {
         string path = self.filePath(id);
         StoreFile? held = self.file(id);
-        if (path.isEmpty() || held == null || !held.attribute("state").equals("cloud")) { return false; }
+        if (path.isEmpty() || held == null || held.attribute("state") != "cloud") { return false; }
         self.unlink(id);
         StorePaths.remove(path);
         self.settle(PathTools.dirname(path));
@@ -202,7 +198,7 @@ class Store {
 
     public string folderPath(string id) { return self.folders.getOrDefault(id, ""); }
 
-    public int folderCount() { return self.folders.size(); }
+    public int folderCount() { return self.folders.length; }
 
     public StoreFile? file(string id, bool write = false) { return StoreFile.open(self.linkPath(id), write); }
 
@@ -219,8 +215,8 @@ class Store {
     class string localName(string name) {
         string local = name.replace("/", "∕");
         if (local.isEmpty()) { local = "_"; }
-        if (local.equals(".") || local.equals("..")) { local = "_" + local; }
-        while (local.len() > 240) { local = local.substring(0, local.len() - 1); }
+        if (local == "." || local == "..") { local = "_" + local; }
+        while (local.length > 240) { local = local.substring(0, local.length - 1); }
         return local;
     }
 
@@ -229,7 +225,7 @@ class Store {
         if (!FileSystem.exists(f"{folder}/{wanted}") && !FileSystem.isSymlink(f"{folder}/{wanted}")) { return wanted; }
         int dot = wanted.lastIndexOf(".");
         string stem = dot > 0 ? wanted.substring(0, dot) : wanted;
-        string extension = dot > 0 ? wanted.substring(dot, wanted.len() - dot) : "";
+        string extension = dot > 0 ? wanted.substring(dot, wanted.length - dot) : "";
         for (int number = 2; number < 100000; number++) {
             string candidate = f"{stem} ({number}){extension}";
             if (!FileSystem.exists(f"{folder}/{candidate}")) { return candidate; }
@@ -240,17 +236,17 @@ class Store {
     private string numbered(string wanted, int number) {
         int dot = wanted.lastIndexOf(".");
         string stem = dot > 0 ? wanted.substring(0, dot) : wanted;
-        string extension = dot > 0 ? wanted.substring(dot, wanted.len() - dot) : "";
+        string extension = dot > 0 ? wanted.substring(dot, wanted.length - dot) : "";
         return number <= 1 ? wanted : f"{stem} ({number}){extension}";
     }
 
     // Whether a name has the " (2)" this store gives the second entry of one name.
     class bool numberedName(string name) {
-        for (int at = 0; at + 3 < name.len(); at++) {
+        for (int at = 0; at + 3 < name.length; at++) {
             if (name.charAt(at) != ' ' || name.charAt(at + 1) != '(') { continue; }
             int end = at + 2;
-            while (end < name.len() && name.charAt(end) >= '0' && name.charAt(end) <= '9') { end++; }
-            if (end > at + 2 && end < name.len() && name.charAt(end) == ')') { return true; }
+            while (end < name.length && name.charAt(end) >= '0' && name.charAt(end) <= '9') { end++; }
+            if (end > at + 2 && end < name.length && name.charAt(end) == ')') { return true; }
         }
         return false;
     }
@@ -284,7 +280,7 @@ class Store {
             string wanted = "";
             if (!FileSystem.isSymlink(child)) {
                 StoreFile? held = StoreFile.open(child);
-                if (held != null && held.attribute("local").equals(name)) {
+                if (held != null && held.attribute("local") == name) {
                     id = held.attribute("id");
                     wanted = Store.localName(held.attribute("name")) + (held.attribute("revision").startsWith("v") && name.endsWith(".gdoc") ? ".gdoc" : "");
                 }
@@ -299,9 +295,9 @@ class Store {
         for entry in known {
             Vector<string> parts = Strings.split(entry, "/");
             string wanted = parts.get(0);
-            if (!wanted.equals(previous) && !taken.has(wanted)) {
+            if (wanted != previous && !taken.has(wanted)) {
                 taken.put(wanted, true);
-                if (!parts.get(2).equals(wanted)) { moving.push(f"{parts.get(1)}/{parts.get(2)}/{wanted}"); }
+                if (parts.get(2) != wanted) { moving.push(f"{parts.get(1)}/{parts.get(2)}/{wanted}"); }
             } else {
                 others.push(entry);
             }
@@ -313,7 +309,7 @@ class Store {
             while (taken.has(self.numbered(parts.get(0), number))) { number++; }
             string local = self.numbered(parts.get(0), number);
             taken.put(local, true);
-            if (!parts.get(2).equals(local)) { moving.push(f"{parts.get(1)}/{parts.get(2)}/{local}"); }
+            if (parts.get(2) != local) { moving.push(f"{parts.get(1)}/{parts.get(2)}/{local}"); }
         }
         for move in moving {  // out of each other's way first
             Vector<string> parts = Strings.split(move, "/");
@@ -365,7 +361,7 @@ class Store {
             self.describe(made, file, local);
             self.folders.put(file.id, path);
             self.added++;
-            if (!local.equals(wanted)) { self.settle(folder); }
+            if (local != wanted) { self.settle(folder); }
             return true;
         }
         StoreFile? made = StoreFile.open(path, true, true);
@@ -386,7 +382,7 @@ class Store {
         else { self.fresh.push(file.id); }
         self.files++;
         self.added++;
-        if (!local.equals(wanted)) { self.settle(folder); }
+        if (local != wanted) { self.settle(folder); }
         return true;
     }
 
@@ -400,7 +396,7 @@ class Store {
             string id = held.attribute("id");
             if (FileSystem.isDir(child)) {
                 int placed = self.volumes.holding(self.logical(child));
-                if (placed >= 0 && child.equals(self.volumes.stand(placed))) { self.detach(placed); }
+                if (placed >= 0 && child == self.volumes.stand(placed)) { self.detach(placed); }
                 self.forgetBelow(child);
                 self.folders.remove(id);
             } else if (!id.isEmpty()) {
@@ -412,8 +408,8 @@ class Store {
     // Take an entry out of the tree into the trash, where it stays for a while.
     public bool discard(string id) {
         string path = self.folders.has(id) ? self.folderPath(id) : self.filePath(id);
-        if (path.isEmpty() || path.equals(self.tree())) { return false; }
-        if (!self.standing(path).equals(path)) {  // a folder kept elsewhere: its stand-in goes, what is on the volume stays
+        if (path.isEmpty() || path == self.tree()) { return false; }
+        if (self.standing(path) != path) {  // a folder kept elsewhere: its stand-in goes, what is on the volume stays
             self.detach(self.volumes.holding(self.logical(path)));
             path = self.standing(path);
         }
@@ -435,8 +431,8 @@ class Store {
     private void moved(string from, string to) {
         for id in self.folders.keys() {
             string path = self.folders.get(id);
-            if (path.equals(from)) { self.folders.put(id, to); }
-            else if (path.startsWith(from + "/")) { self.folders.put(id, to + path.substring(from.len(), path.len() - from.len())); }
+            if (path == from) { self.folders.put(id, to); }
+            else if (path.startsWith(from + "/")) { self.folders.put(id, to + path.substring(from.length, path.length - from.length)); }
         }
     }
 
@@ -471,7 +467,7 @@ class Store {
         if (opened == null) { return; }
         StoreFile held = opened;
         bool touched = false;
-        if (!held.attribute("parent").equals(file.parent) || !held.attribute("name").equals(file.name)) {
+        if (held.attribute("parent") != file.parent || held.attribute("name") != file.name) {
             string target = self.folderPath(file.parent);
             if (target.isEmpty()) {  // moved out of the tree
                 held.close();
@@ -481,7 +477,7 @@ class Store {
             StoreFile? there = StoreFile.open(path);
             held.setAttribute("parent", file.parent);
             held.setAttribute("name", file.name);
-            if (there != null && there.attribute("id").equals(file.id)) {  // otherwise it was moved here too, and that move is still to be sent
+            if (there != null && there.attribute("id") == file.id) {  // otherwise it was moved here too, and that move is still to be sent
                 string local = self.availableName(target, Store.localName(file.name) + (file.isDocument() ? ".gdoc" : ""));
                 if (!self.rename(path, f"{target}/{local}")) { throw f"Cannot move {path}"; }
                 held.setAttribute("local", local);
@@ -490,16 +486,16 @@ class Store {
             }
             touched = true;
         }
-        if (!folder && !file.isDocument() && !held.attribute("revision").equals(file.revision)) {
+        if (!folder && !file.isDocument() && held.attribute("revision") != file.revision) {
             string place = self.filePath(file.id);
             StoreFile? there = StoreFile.open(place);
-            if (there == null || !there.attribute("id").equals(file.id)) { return; }  // moved here and not sent yet: the uploader brings the new content in after the move
+            if (there == null || there.attribute("id") != file.id) { return; }  // moved here and not sent yet: the uploader brings the new content in after the move
             self.replace(place, file);
             self.changed++;
             return;
         }
-        bool cloud = held.attribute("state").equals("cloud");
-        if (!folder && held.modified() != file.modified && (cloud || held.attribute("synced").equals(held.shape()))) {  // a file changed here keeps its own time: that time is how the change is known
+        bool cloud = held.attribute("state") == "cloud";
+        if (!folder && held.modified() != file.modified && (cloud || held.attribute("synced") == held.shape())) {  // a file changed here keeps its own time: that time is how the change is known
             held.setModified(file.modified);
             if (!cloud) { held.setAttribute("synced", held.shape()); }  // only the time moved: the file is still what both sides agreed on
             touched = true;
@@ -526,7 +522,7 @@ class Store {
         if (id.isEmpty()) { return; }
         self.folders.put(id, self.tree());
         self.scanBelow(self.tree());
-        for (int index = 0; index < self.attached.len; index++) { self.attached.set(index, false); }
+        for (int index = 0; index < self.attached.length; index++) { self.attached.set(index, false); }
         self.attend();
         self.files = 0;
         for bucket in FileSystem.listDir(self.root + "/ids") { self.files += self.counted(f"{self.root}/ids/{bucket}"); }
@@ -555,7 +551,7 @@ class Store {
             StoreFile? held = StoreFile.open(source);
             if (held == null) { throw f"Cannot open {source}"; }
             if (FileSystem.isDir(source)) {
-                if (FileSystem.mkdir(target, 493) != 0 && !FileSystem.isDir(target)) { throw f"Cannot make {target}"; }
+                if (FileSystem.mkdir(target, 0o755) != 0 && !FileSystem.isDir(target)) { throw f"Cannot make {target}"; }
                 StoreFile? made = StoreFile.open(target);
                 if (made == null) { throw f"Cannot open {target}"; }
                 self.carry(held, made);
@@ -568,9 +564,9 @@ class Store {
             self.carry(held, made);
             long long size = held.size();
             if (!made.resize(size)) { throw f"Cannot size {target}"; }
-            if (!held.attribute("state").equals("cloud") && size > 0LL && !made.fill(0LL, held, size)) { throw f"Cannot copy {source}"; }
+            if (held.attribute("state") != "cloud" && size > 0LL && !made.fill(0LL, held, size)) { throw f"Cannot copy {source}"; }
             made.setModified(held.modified());
-            if (!held.attribute("synced").isEmpty() && held.attribute("synced").equals(held.shape())) { made.setAttribute("synced", made.shape()); }
+            if (!held.attribute("synced").isEmpty() && held.attribute("synced") == held.shape()) { made.setAttribute("synced", made.shape()); }
             string id = held.attribute("id");
             if (!id.isEmpty()) {
                 StorePaths.remove(self.linkIn(self.root, id));
@@ -594,9 +590,9 @@ class Store {
             if (FileSystem.mkdirp(f"{location}/{name}") != 0 && !FileSystem.isDir(f"{location}/{name}")) { return f"cannot prepare {location}"; }
         }
         string shown = self.volumes.shown(index);
-        if (FileSystem.listDir(shown).len > 0) { return f"{location} already holds another folder"; }
+        if (FileSystem.listDir(shown).length > 0) { return f"{location} already holds another folder"; }
         string stand = self.volumes.stand(index);
-        bool empty = FileSystem.listDir(stand).len == 0;  // nothing to bring: the folder's files are not known here
+        bool empty = FileSystem.listDir(stand).length == 0;  // nothing to bring: the folder's files are not known here
         self.transfer(stand, shown, location);
         StoreFile? from = StoreFile.open(stand);
         StoreFile? to = StoreFile.open(shown);
@@ -615,13 +611,13 @@ class Store {
     public string take(string source, string path, string sha256) {
         StoreFile? there = StoreFile.open(path);
         if (there == null || there.attribute("id").isEmpty() || FileSystem.isDir(path)) { return "unknown"; }
-        if (!there.attribute("state").equals("cloud")) { return "here"; }
+        if (there.attribute("state") != "cloud") { return "here"; }
         StoreFile? given = StoreFile.open(source);
         if (given == null) { return "unreadable"; }
         // "time" in place of a checksum: the same size and the same modification time, to the second, is taken as the
         // same file. That is what a sync that compares sizes and times has already been trusting.
-        bool same = !sha256.isEmpty() && sha256.equals(there.attribute("sha256"));
-        if (sha256.equals("time")) { same = given.modified() / 1000LL == there.modified() / 1000LL; }
+        bool same = !sha256.isEmpty() && sha256 == there.attribute("sha256");
+        if (sha256 == "time") { same = given.modified() / 1000LL == there.modified() / 1000LL; }
         if (given.size() != there.size() || !same) { return "different"; }
         string id = there.attribute("id");
         string home = self.volumes.home(path);
@@ -659,7 +655,7 @@ class Store {
             if (FileSystem.isSymlink(child)) { continue; }
             if (FileSystem.isDir(child)) {
                 int placed = self.volumes.holding(self.logical(child));
-                if (!(placed >= 0 && child.equals(self.volumes.stand(placed)))) { self.verifyBelow(child); }
+                if (!(placed >= 0 && child == self.volumes.stand(placed))) { self.verifyBelow(child); }
                 continue;
             }
             StoreFile? held = StoreFile.open(child);
@@ -682,7 +678,7 @@ class Store {
         self.checked = 0;
         self.verifyBelow(self.tree());
         Vector<string> homes = [self.root];
-        for (int index = 0; index < self.volumes.locations.len; index++) {
+        for (int index = 0; index < self.volumes.locations.length; index++) {
             if (!self.attached.get(index)) { continue; }
             self.verifyBelow(self.volumes.shown(index));
             homes.push(self.volumes.locations.get(index));
@@ -709,7 +705,7 @@ class Store {
     public string expected(string path) {
         StoreFile? there = StoreFile.open(path);
         if (there == null || there.attribute("id").isEmpty() || FileSystem.isDir(path)) { return ""; }
-        bool clean = there.attribute("synced").equals(there.shape());
+        bool clean = there.attribute("synced") == there.shape();
         return f"{there.attribute("sha256")} {there.attribute("state")}{clean ? "" : "-changed"}";
     }
 
@@ -720,7 +716,7 @@ class Store {
         if (there == null || there.attribute("id").isEmpty() || FileSystem.isDir(path)) { return "unknown"; }
         StoreFile? given = StoreFile.open(source);
         if (given == null) { return "unreadable"; }
-        return given.size() == there.size() && !sha256.isEmpty() && sha256.equals(there.attribute("sha256")) ? "same" : "different";
+        return given.size() == there.size() && !sha256.isEmpty() && sha256 == there.attribute("sha256") ? "same" : "different";
     }
 
     private bool copy(StoreFile from, string to) {  // sharing blocks where the filesystem can
@@ -754,7 +750,7 @@ class Store {
             for id in FileSystem.listDir(f"{self.root}/ids/{bucket}") {
                 StoreFile? held = StoreFile.open(f"{self.root}/ids/{bucket}/{id}");
                 if (held == null || held.firstPresent(0LL) >= held.size()) { continue; }  // nothing of it is here
-                bool clean = held.attribute("state").equals("cloud") || held.attribute("synced").equals(held.shape());
+                bool clean = held.attribute("state") == "cloud" || held.attribute("synced") == held.shape();
                 if (clean && held.size() > 0LL) { result.push(f"{1000000000000LL + held.accessed()}/{held.blocks() * 512LL}/{id}"); }
             }
         }
@@ -768,7 +764,7 @@ class Store {
         string top = self.folders.get(id);
         int total = 1;
         for path in self.folders.values() {
-            if (path.equals(top) || path.startsWith(top + "/")) { total += FileSystem.listDir(path).len; }
+            if (path == top || path.startsWith(top + "/")) { total += FileSystem.listDir(path).length; }
         }
         return total;
     }
@@ -776,7 +772,7 @@ class Store {
     // Whether a downloaded file differs from what both sides last agreed on.
     public bool changedHere(string id) {
         StoreFile? held = self.file(id);
-        return held != null && held.attribute("state").equals("local") && !held.attribute("synced").isEmpty() && !held.attribute("synced").equals(held.shape());
+        return held != null && held.attribute("state") == "local" && !held.attribute("synced").isEmpty() && held.attribute("synced") != held.shape();
     }
 
     public string trashed(string id) {
@@ -790,9 +786,9 @@ class Store {
 
     private void scanBelow(string path) {
         for entry in StorePaths.kinds(path, true) {  // the folders alone, said by the listing: nothing is made or asked for each of the files
-            string child = f"{path}/{entry.substring(1, entry.len() - 1)}";
+            string child = f"{path}/{entry.substring(1, entry.length - 1)}";
             int placed = self.volumes.holding(self.logical(child));
-            if (placed >= 0 && child.equals(self.volumes.stand(placed))) { continue; }  // a stand-in: its folder is found on its volume
+            if (placed >= 0 && child == self.volumes.stand(placed)) { continue; }  // a stand-in: its folder is found on its volume
             StoreFile? held = StoreFile.open(child);
             string id = held == null ? "" : held.attribute("id");
             if (!id.isEmpty()) { self.folders.put(id, child); }

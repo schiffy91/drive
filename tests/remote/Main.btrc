@@ -1,10 +1,8 @@
-import Library.Bytes;
-import Library.CLI;
-import Library.Digest;
-import Library.FileSystem;
-import Library.IO;
-import Library.Strings;
-import Library.Vector;
+import Library.System.CLI;
+import Library.Crypto.Hash;
+import Library.System.FileSystem;
+import Library.System.FileSystem.IO;
+import Library.Core.Text.Strings;
 
 import testkit.Check;
 import ../../src/remote/DriveApi.btrc;
@@ -89,17 +87,17 @@ class RemoteContract {
 
     private void files() {
         string? root = self.api.rootId();
-        Check.that(root != null && root.equals("root"), "the root folder is found");
+        Check.that(root != null && root == "root", "the root folder is found");
         DriveFile folder = self.must(self.api.createFolder("root", "Documents"), "a folder is made");
-        Check.that(folder.isFolder() && folder.parent.equals("root") && folder.name.equals("Documents"), "the folder is described as made");
+        Check.that(folder.isFolder() && folder.parent == "root" && folder.name == "Documents", "the folder is described as made");
 
         string content = "0123456789 the quick brown fox";
         DriveFile uploaded = self.must(self.api.upload("", folder.id, "notes.txt", self.write("notes.txt", content), 1700000000123LL), "a new file is uploaded");
-        Check.that(uploaded.size == (long long)content.len() && uploaded.sha256.equals(SHA256.digest(content)), "the upload arrives whole");
-        Check.that(uploaded.modified == 1700000000123LL && uploaded.parent.equals(folder.id) && !uploaded.isFolder(), "its time and place are the ones sent");
+        Check.that(uploaded.size == (long long)content.length && uploaded.sha256 == SHA256.digest(content), "the upload arrives whole");
+        Check.that(uploaded.modified == 1700000000123LL && uploaded.parent == folder.id && !uploaded.isFolder(), "its time and place are the ones sent");
 
         DriveFile replaced = self.must(self.api.upload(uploaded.id, "", "", self.write("notes2.txt", "shorter"), -1LL), "new content replaces the old");
-        Check.that(replaced.id.equals(uploaded.id) && replaced.size == 7LL && !replaced.revision.equals(uploaded.revision) && replaced.version > uploaded.version, "the file keeps its id and gets a new revision");
+        Check.that(replaced.id == uploaded.id && replaced.size == 7LL && replaced.revision != uploaded.revision && replaced.version > uploaded.version, "the file keeps its id and gets a new revision");
 
         DriveFile big = self.must(self.api.upload("", "root", "range.bin", self.write("range.bin", content), -1LL), "a second file is uploaded");
         self.control("log?clear=1");
@@ -114,9 +112,9 @@ class RemoteContract {
         move.removeParent = "root";
         move.modified = 1600000000000LL;
         DriveFile moved = self.must(self.api.update(big.id, move), "a file is renamed and moved");
-        Check.that(moved.name.equals("renamed.bin") && moved.parent.equals(folder.id) && moved.modified == 1600000000000LL, "name, folder and time changed together");
+        Check.that(moved.name == "renamed.bin" && moved.parent == folder.id && moved.modified == 1600000000000LL, "name, folder and time changed together");
         DriveFile again = self.must(self.api.file(big.id), "a file is read back by id");
-        Check.that(again.name.equals("renamed.bin") && again.sha256.equals(big.sha256), "and its content is untouched");
+        Check.that(again.name == "renamed.bin" && again.sha256 == big.sha256, "and its content is untouched");
         Check.that(self.api.file("no-such-id") == null && self.refused(self.api, DRIVE_NOT_FOUND, false), "a missing id is reported as missing");
     }
 
@@ -154,12 +152,12 @@ class RemoteContract {
         }
         Check.equal(Strings.join(seen, ","), "trashed later.txt,removed", "each changed file arrives once, in its latest state");
         DriveChanges quiet = self.fed(page.resume);
-        Check.that(quiet.changes.len == 0 && quiet.resume.equals(page.resume), "nothing new means an empty page at the same position");
+        Check.that(quiet.changes.length == 0 && quiet.resume == page.resume, "nothing new means an empty page at the same position");
         self.control("page?size=1");
         DriveChanges first = self.fed(start);
-        Check.that(first.changes.len == 1 && !first.next.isEmpty() && first.resume.isEmpty(), "a long feed comes a page at a time");
+        Check.that(first.changes.length == 1 && !first.next.isEmpty() && first.resume.isEmpty(), "a long feed comes a page at a time");
         DriveChanges second = self.fed(first.next);
-        Check.that(second.changes.len == 1 && second.next.isEmpty() && second.resume.equals(page.resume), "and its last page says where to resume");
+        Check.that(second.changes.length == 1 && second.next.isEmpty() && second.resume == page.resume, "and its last page says where to resume");
         self.control("page?size=1000");
         Check.that(self.api.changes("999999") == null && self.refused(self.api, DRIVE_EXPIRED, false), "a position the Drive no longer has is reported as expired");
     }
@@ -195,7 +193,7 @@ class RemoteContract {
         Check.that(nowhere.rootId() == null && self.refused(nowhere, DRIVE_NETWORK, true), "no network is reported as something to try again later");
     }
 
-    private int times(string text, string part) { return Strings.split(text, part).len - 1; }
+    private int times(string text, string part) { return Strings.split(text, part).length - 1; }
 
     private DriveFile sent(DriveApi api, DriveFile? file, string what) {
         DriveError? failure = api.failure;
@@ -212,19 +210,19 @@ class RemoteContract {
         string content = "";
         for (int line = 0; line < 20; line++) { content = content + f"line {line + 10} of a file that is sent in two goes.........\n"; }
         string path = self.write("resume.bin", content);
-        int size = content.len();
+        int size = content.length;
         long long modified = 1700000000000LL;
         self.control("log?clear=1");
         self.control("cut?bytes=300");
         Check.that(once.upload("", "root", "resume.bin", path, modified) == null && self.refused(once, DRIVE_SERVER, true), "a sending that is cut off is something to try again");
-        Check.that(FileSystem.listDir(sessions).len == 1, "and its session is kept");
+        Check.that(FileSystem.listDir(sessions).length == 1, "and its session is kept");
         DriveFile whole = self.sent(once, once.upload("", "root", "resume.bin", path, modified), "the next try finishes it");
         string log = self.control("log?clear=1");
         Check.that(log.contains(f"from 0: {size} bytes") && log.contains(f"from 300: {size - 300} bytes"), f"by sending only what the Drive did not have: {log}");
         Check.that(self.times(log, "POST /upload/drive/v3/files") == 1, "in the one session it had opened");
         string back = self.scratch + "/resumed";
-        Check.that(self.api.download(whole.id, 0LL, (long long)size - 1LL, back) && FileSystem.readText(back).equals(content), "and the file on the Drive is the file");
-        Check.that(FileSystem.listDir(sessions).len == 0, "after which the session is forgotten");
+        Check.that(self.api.download(whole.id, 0LL, (long long)size - 1LL, back) && FileSystem.readText(back) == content, "and the file on the Drive is the file");
+        Check.that(FileSystem.listDir(sessions).length == 0, "after which the session is forgotten");
 
         DriveApi patient = self.client("refresh-ok");  // a caller that waits gets through a cut in one call
         patient.sessions = sessions;
@@ -245,7 +243,7 @@ class RemoteContract {
         Check.that(once.upload("", "root", "forgotten.bin", other, modified) == null, "a fourth is cut off");
         self.control("forget");
         self.sent(once, once.upload("", "root", "forgotten.bin", other, modified), "a session the Drive no longer has is replaced by a new one");
-        Check.that(FileSystem.listDir(sessions).len == 0, "and nothing of the old one is kept");
+        Check.that(FileSystem.listDir(sessions).length == 0, "and nothing of the old one is kept");
 
         self.control("lose?count=1&status=503");
         self.control("log?clear=1");
@@ -254,14 +252,14 @@ class RemoteContract {
         log = self.control("log?clear=1");
         Check.that(self.times(log, "sent ") == 1 && self.times(log, "POST /upload/drive/v3/files") == 1, f"so nothing is sent twice and no second file is made: {log}");
         DriveListing? named = self.api.named("root", "answered.bin");
-        Check.that(named != null && named.files.len == 1 && named.files.get(0).id == answered.id, "there is one file of that name");
+        Check.that(named != null && named.files.length == 1 && named.files.get(0).id == answered.id, "there is one file of that name");
 
         DriveApi plain = self.client("refresh-ok");  // without a folder for sessions nothing is kept
         plain.attempts = 1;
         self.control("cut?bytes=300");
         Check.that(plain.upload("", "root", "plain.bin", path, modified) == null, "a caller that keeps no sessions is cut off");
         self.sent(plain, plain.upload("", "root", "plain.bin", path, modified), "and sends the file again");
-        Check.that(self.control("log?clear=1").contains(f"from 0: {size} bytes") && FileSystem.listDir(sessions).len == 0, "from the start");
+        Check.that(self.control("log?clear=1").contains(f"from 0: {size} bytes") && FileSystem.listDir(sessions).length == 0, "from the start");
     }
 
     private void several() {
@@ -276,12 +274,12 @@ class RemoteContract {
         Vector<string> arguments = Strings.split(FileSystem.readText(self.recorded), "\n");
         int requests = 0;
         for argument in arguments {
-            if (argument.equals("--config")) { requests++; }
+            if (argument == "--config") { requests++; }
             Check.that(!argument.contains("Bearer") && !argument.toLower().contains("authorization") && !argument.contains("access-"), f"no command line carries the sign-in: {argument}");
             Check.that(!argument.contains("://"), f"no command line carries an address, which may hold an upload session: {argument}");
         }
         Check.that(requests > 40, f"the requests above were recorded ({requests})");
-        Check.that(FileSystem.listDir(self.scratch + "/transport").len == 0, "and no request's private file is left behind");
+        Check.that(FileSystem.listDir(self.scratch + "/transport").length == 0, "and no request's private file is left behind");
     }
 
     public void run() {

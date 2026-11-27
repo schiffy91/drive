@@ -1,6 +1,5 @@
-import Library.CLI;
-import Library.FileSystem;
-import Library.JSON;
+import Library.System.CLI;
+import Library.System.FileSystem;
 import testkit.Lab;
 import ../Fixture.btrc;
 

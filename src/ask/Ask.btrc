@@ -1,11 +1,10 @@
-import Library.App;
-import Library.Callback;
-import Library.Console;
-import Library.GUI;
-import Library.GUI.IButton;
-import Library.GUI.ILabel;
-import Library.GUI.IWindow;
-import Library.Platform;
+import Library.UI.Native;
+import Library.Interop.Callback;
+import Library.System.Terminal.Console;
+import Library.UI.Native.IButton;
+import Library.UI.Native.ILabel;
+import Library.UI.Native.IWindow;
+import Library.System.Platform;
 
 import ../door/Channel.btrc;
 

@@ -1,8 +1,8 @@
-import Library.Console;
-import Library.FileSystem;
-import Library.Platform;
-import Library.Process;
-import Library.Tray;
+import Library.System.Terminal.Console;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+import Library.UI.Native.Tray;
 
 import ./Progress.btrc;
 
@@ -33,7 +33,7 @@ class DriveTray {
         self.tray.setIcon(self.picture(progress.icon()));
         self.tray.setTip(progress.tip());
         // Measuring walks every kept file, so it is left to another process, and only once things have settled.
-        bool settled = progress.state().equals("synced");
+        bool settled = progress.state() == "synced";
         if (settled && !self.measured) { UnixShell().run("setsid --fork drive usage --save > /dev/null 2>&1 < /dev/null", logFailure=false); }
         self.measured = settled;
     }

@@ -1,11 +1,6 @@
-import Library.Bytes;
-import Library.FileSystem;
-import Library.IO;
-import Library.JSON;
-import Library.Map;
-import Library.Strings;
-import Library.Timer;
-import Library.Vector;
+import Library.System.FileSystem;
+import Library.System.FileSystem.IO;
+import Library.Core.Text.Strings;
 
 import ../store/StoreFile.btrc;
 
@@ -41,7 +36,7 @@ class Readers {
 
     public Readers(string path) {
         self.path = path;
-        JSONValue stored = JSONValue.readFile(path);
+        JSONValue stored = JSONValue.parse(Path.readAll(path));
         for key in stored.keys() { self.decisions.put(key, stored.get(key).asString()); }
     }
 
@@ -64,7 +59,7 @@ class Readers {
         Vector<string> arguments = [];
         Bytes raw = StorePaths.contents(f"/proc/{process}/cmdline");
         Bytes word = Bytes();
-        for (int index = 0; index < raw.length(); index++) {
+        for (int index = 0; index < raw.length; index++) {
             if (raw.get(index) != 0) {
                 word.append(raw.get(index));
                 continue;
@@ -78,7 +73,7 @@ class Readers {
     // "python" for python3.13 and the like; empty for a program that is not an interpreter.
     private string interpreter(string name) {
         for prefix in ["python", "bash", "sh", "zsh", "dash", "node", "perl", "ruby", "lua", "php"] {
-            if (name.equals(prefix) || (name.startsWith(prefix) && Strings.isDigit(name.charAt(prefix.len())))) { return prefix; }
+            if (name == prefix || (name.startsWith(prefix) && Strings.isDigit(name.charAt(prefix.length)))) { return prefix; }
         }
         return "";
     }
@@ -88,21 +83,21 @@ class Readers {
         if (process <= 0) { return Reader("unknown", "a program this machine cannot identify"); }
         string program = PathTools.basename(FileSystem.readLink(f"/proc/{process}/exe"));
         if (program.isEmpty()) { return Reader("unknown", "a program this machine cannot identify"); }
-        if (program.startsWith(".") && program.endsWith("-wrapped")) { program = program.substring(1, program.len() - 9); }  // Nix wrappers
+        if (program.startsWith(".") && program.endsWith("-wrapped")) { program = program.substring(1, program.length - 9); }  // Nix wrappers
         Vector<string> arguments = self.arguments(process);
-        if (["coreutils", "busybox", "toybox"].contains(program) && arguments.len > 0) {  // one binary under many names
+        if (["coreutils", "busybox", "toybox"].contains(program) && arguments.length > 0) {  // one binary under many names
             string shebang = "--coreutils-prog-shebang=";
-            if (arguments.len > 1 && arguments.get(1).startsWith(shebang)) { program = arguments.get(1).substring(shebang.len(), arguments.get(1).len() - shebang.len()); }
+            if (arguments.length > 1 && arguments.get(1).startsWith(shebang)) { program = arguments.get(1).substring(shebang.length, arguments.get(1).length - shebang.length); }
             else { program = PathTools.basename(arguments.get(0)); }
         }
-        if (program.equals("kioworker") && arguments.len > 2) { return Reader(f"kioworker:{arguments.get(2)}", f"the file manager's {arguments.get(2)} helper"); }  // KDE runs previews and transfers through one program
+        if (program == "kioworker" && arguments.length > 2) { return Reader(f"kioworker:{arguments.get(2)}", f"the file manager's {arguments.get(2)} helper"); }  // KDE runs previews and transfers through one program
         string interpreter = self.interpreter(program);
         if (interpreter.isEmpty()) { return Reader(program, program); }
         program = interpreter;
-        for (int index = 1; index < arguments.len; index++) {
+        for (int index = 1; index < arguments.length; index++) {
             string argument = arguments.get(index);
             if (argument.startsWith("-")) {
-                if (argument.equals("-c")) { break; }  // a one-line command, not a script
+                if (argument == "-c") { break; }  // a one-line command, not a script
                 continue;
             }
             return Reader(f"{program}:{argument}", f"{PathTools.basename(argument)} (run by {program})");
@@ -119,24 +114,24 @@ class Readers {
     // Whether `who` may have `bytes` of the not-downloaded file `id`: "ok", "denied", or "ask".
     public string verdict(Reader who, string id, long long bytes) {
         string decision = self.decisions.getOrDefault(who.key, "");
-        if (decision.equals("allow")) { return "ok"; }
-        if (decision.equals("block") || self.denied.contains(who.key)) { return "denied"; }
+        if (decision == "allow") { return "ok"; }
+        if (decision == "block" || self.denied.contains(who.key)) { return "denied"; }
         if (self.budgetFiles <= 0) { return "ok"; }
         ReaderUse use = self.use(who.key);
         if (use.once) { return "ok"; }
         if (!use.files.contains(id)) { use.files.push(id); }
         use.bytes += bytes;
-        return use.files.len > self.budgetFiles || use.bytes > self.budgetBytes ? "ask" : "ok";
+        return use.files.length > self.budgetFiles || use.bytes > self.budgetBytes ? "ask" : "ok";
     }
 
     // What a person decided: allow, block, or once (for the current stretch only).
     public bool decide(string key, string decision) {
-        if (decision.equals("once")) {
+        if (decision == "once") {
             self.use(key).once = true;
             return true;
         }
-        if (decision.equals("forget")) { self.decisions.remove(key); }
-        else if (decision.equals("allow") || decision.equals("block")) { self.decisions.put(key, decision); }
+        if (decision == "forget") { self.decisions.remove(key); }
+        else if (decision == "allow" || decision == "block") { self.decisions.put(key, decision); }
         else { return false; }
         self.uses.remove(key);
         self.save();

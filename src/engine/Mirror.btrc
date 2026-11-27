@@ -1,9 +1,7 @@
-import Library.Map;
-import Library.Vector;
 
 import ../remote/DriveApi.btrc;
 import ../remote/DriveFile.btrc;
-import Library.Console;
+import Library.System.Terminal.Console;
 
 import ../store/Store.btrc;
 import ../store/StoreFile.btrc;
@@ -67,7 +65,7 @@ class Mirror {
         }
         Vector<string> waiting = [root];  // folders whose contents are still to be made
         int reached = 0;
-        while (waiting.len > 0) {
+        while (waiting.length > 0) {
             string folder = waiting.pop();
             if (!children.has(folder)) { continue; }
             for file in children.get(folder) {
@@ -77,7 +75,7 @@ class Mirror {
             }
             children.remove(folder);
         }
-        for orphans in children.values() { self.store.skipped += orphans.len; }  // under folders that are not in the tree
+        for orphans in children.values() { self.store.skipped += orphans.length; }  // under folders that are not in the tree
         if (!self.store.setPosition(start)) { throw "Cannot record the change feed position"; }
     }
 
@@ -89,7 +87,7 @@ class Mirror {
     private void renew(DriveFile file) {  // an entry the store has
         Uploader? uploader = self.uploader;
         StoreFile? held = self.store.file(file.id);
-        if (uploader != null && !uploader.overwriteConflicts && held != null && self.store.changedHere(file.id) && !held.attribute("revision").equals(file.revision)) { uploader.collide(file.id, file); }  // changed on both sides
+        if (uploader != null && !uploader.overwriteConflicts && held != null && self.store.changedHere(file.id) && held.attribute("revision") != file.revision) { uploader.collide(file.id, file); }  // changed on both sides
         else { self.store.update(file); }
     }
 
@@ -137,7 +135,7 @@ class Mirror {
             if (!self.apply(change)) { waiting.push(change); }
         }
         bool progress = true;
-        while (progress && waiting.len > 0) {
+        while (progress && waiting.length > 0) {
             progress = false;
             Vector<DriveChange> still = [];
             for change in waiting {
@@ -146,7 +144,7 @@ class Mirror {
             }
             waiting = still;
         }
-        self.store.skipped += waiting.len;
+        self.store.skipped += waiting.length;
         if (!self.store.setPosition(page.next.isEmpty() ? page.resume : page.next)) { throw "Cannot record the change feed position"; }
         self.braked = false;
         self.streak += deletions;

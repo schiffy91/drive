@@ -1,14 +1,10 @@
-import Library.Bytes;
-import Library.Console;
-import Library.FileSystem;
-import Library.FileSystem.IUserspaceFileSystem;
-import Library.FileSystem.Userspace;
-import Library.FileSystem.UserspaceForwarding;
-import Library.FileSystem.UserspaceRequest;
-import Library.Map;
-import Library.Strings;
-import Library.Timer;
-import Library.Vector;
+import Library.System.Terminal.Console;
+import Library.System.FileSystem;
+import Library.System.FUSE.IUserspaceFileSystem;
+import Library.System.FUSE.Userspace;
+import Library.System.FUSE.UserspaceForwarding;
+import Library.System.FUSE.UserspaceRequest;
+import Library.Core.Text.Strings;
 
 import ../store/Format.btrc;
 import ../store/StoreFile.btrc;
@@ -133,7 +129,7 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
             return;
         }
         StoreFile probe = probed;
-        bool cloud = probe.attribute("state").equals("cloud") && !self.unguarded;
+        bool cloud = probe.attribute("state") == "cloud" && !self.unguarded;
         long long today = StorePaths.nowSeconds();
         if (today - probe.accessed() > 86400LL) { probe.setAccessed(today); }  // eviction takes the least recently opened; a day is fine enough
         if (writing) { self.note("changed", self.pathOf(node)); }
@@ -172,13 +168,13 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
         if (!self.knocks.has(ticket)) { return; }
         DoorKnock knock = self.knocks.get(ticket);
         self.knocks.remove(ticket);
-        if (!outcome.equals("ok")) {
-            knock.reply.fail(outcome.equals("denied") ? UserspaceError.notPermitted() : outcome.equals("offline") ? UserspaceError.unavailable() : UserspaceError.io());
+        if (outcome != "ok") {
+            knock.reply.fail(outcome == "denied" ? UserspaceError.notPermitted() : outcome == "offline" ? UserspaceError.unavailable() : UserspaceError.io());
             return;
         }
         if (knock.writing) {
             StoreFile? fetched = StoreFile.reopen(self.inner.descriptor(knock.node));
-            if (fetched == null || fetched.attribute("state").equals("cloud")) {  // replaced on the Drive while it was being fetched: never hand a writer holes
+            if (fetched == null || fetched.attribute("state") == "cloud") {  // replaced on the Drive while it was being fetched: never hand a writer holes
                 knock.reply.fail(UserspaceError.stale());
                 return;
             }
@@ -261,7 +257,7 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
         }
         if (changes.hasSize) {
             StoreFile? probe = StoreFile.reopen(self.inner.descriptor(node));
-            if (probe != null && probe.attribute("state").equals("cloud")) {
+            if (probe != null && probe.attribute("state") == "cloud") {
                 if (changes.size != 0L) {  // cutting a file that is not here would need all of it first
                     reply.fail(UserspaceError.unavailable());
                     return;
@@ -305,7 +301,7 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
         string path = self.below(parent, name);
         if (self.readOnly) { reply.fail(self.readOnlyError()); }
         else if (self.volumes.anchors(path)) { reply.fail(UserspaceError.fromNative(StorePaths.errnoBusy())); }  // a folder kept on another volume, or one it is under
-        else if (FileSystem.isDir(self.volumes.real(path)) && FileSystem.listDir(self.volumes.real(path)).len > 0) { reply.fail(UserspaceError.notEmpty()); }
+        else if (FileSystem.isDir(self.volumes.real(path)) && FileSystem.listDir(self.volumes.real(path)).length > 0) { reply.fail(UserspaceError.notEmpty()); }
         else if (self.discard(path)) { reply.done(); }
         else { self.inner.removeDirectory(reply, parent, name); }
     }
@@ -322,7 +318,7 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
         }
         string full = self.volumes.real(target);
         if (!exclusive && !exchange && FileSystem.exists(full)) {  // what the move replaces is a delete of its own
-            if (FileSystem.isDir(full) && FileSystem.listDir(full).len > 0) {
+            if (FileSystem.isDir(full) && FileSystem.listDir(full).length > 0) {
                 reply.fail(UserspaceError.notEmpty());
                 return;
             }
@@ -355,8 +351,8 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
         if (!self.waits.has(ticket)) { return; }
         DoorWait wait = self.waits.get(ticket);
         self.waits.remove(ticket);
-        if (!outcome.equals("ok")) {
-            wait.reply.fail(outcome.equals("denied") ? UserspaceError.notPermitted() : outcome.equals("offline") ? UserspaceError.unavailable() : UserspaceError.io());
+        if (outcome != "ok") {
+            wait.reply.fail(outcome == "denied" ? UserspaceError.notPermitted() : outcome == "offline" ? UserspaceError.unavailable() : UserspaceError.io());
         } else if (!self.opens.has(wait.handle)) {
             wait.reply.fail(UserspaceError.stale());
         } else if (!self.opens.get(wait.handle).file.has(wait.offset, (long long)wait.size)) {
@@ -390,9 +386,9 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
             if (message.isEmpty()) { break; }
             if (Channel.greeted(message) > 0) { self.engineSpeaks = Channel.greeted(message); }
             Vector<string> words = Strings.split(message, " ");
-            if (words.len == 3 && words.get(0).equals("done") && self.knocks.has(words.get(1).toLong())) { self.admitted(words.get(1).toLong(), words.get(2)); }
-            else if (words.len == 3 && words.get(0).equals("done")) { self.finished(words.get(1).toLong(), words.get(2)); }
-            if (words.len == 3 && words.get(0).equals("opened")) { self.admitted(words.get(1).toLong(), words.get(2)); }
+            if (words.length == 3 && words.get(0) == "done" && self.knocks.has(words.get(1).toLong())) { self.admitted(words.get(1).toLong(), words.get(2)); }
+            else if (words.length == 3 && words.get(0) == "done") { self.finished(words.get(1).toLong(), words.get(2)); }
+            if (words.length == 3 && words.get(0) == "opened") { self.admitted(words.get(1).toLong(), words.get(2)); }
         }
         if (engine != null && !engine.isOpen()) { self.abandon(); }
     }
@@ -401,8 +397,8 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
     // Show each placed folder whose volume is here in place of its stand-in, and make the others unavailable.
     // A volume that went away is let go of, so that it can be unmounted.
     private void tend() {
-        while (self.showing.len < self.volumes.paths.len) { self.showing.push(-1); }
-        for (int index = 0; index < self.volumes.paths.len; index++) {
+        while (self.showing.length < self.volumes.paths.length) { self.showing.push(-1); }
+        for (int index = 0; index < self.volumes.paths.length; index++) {
             int now = self.volumes.present(index) ? 1 : 0;
             if (now == self.showing.get(index)) { continue; }
             string stand = self.volumes.stand(index);
@@ -415,7 +411,7 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
 
     public void serve(UserspaceMount mount) {
         while (true) {
-            if (self.volumes.paths.len > 0 && MonotonicClock.milliseconds() - self.looked >= 2000LL) {
+            if (self.volumes.paths.length > 0 && MonotonicClock.milliseconds() - self.looked >= 2000LL) {
                 self.tend();
                 self.looked = MonotonicClock.milliseconds();
             }

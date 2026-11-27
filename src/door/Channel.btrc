@@ -1,5 +1,4 @@
-import Library.Strings;
-import Library.Vector;
+import Library.Core.Text.Strings;
 
 // One end of the socket between the door and the engine. Messages are single lines of words.
 class Channel {
@@ -13,7 +12,7 @@ class Channel {
 
     class int greeted(string message) {  // the version in "hello N"; 0: not a greeting
         Vector<string> words = Strings.split(message, " ");
-        return words.len == 2 && words.get(0).equals("hello") && words.get(1).toInt() > 0 ? words.get(1).toInt() : 0;
+        return words.length == 2 && words.get(0) == "hello" && words.get(1).toInt() > 0 ? words.get(1).toInt() : 0;
     }
 
     class Channel? listen(string path) {

@@ -1,10 +1,7 @@
-import Library.Digest;
-import Library.FileSystem;
-import Library.HTTP;
-import Library.JSON;
-import Library.Strings;
-import Library.Timer;
-import Library.Vector;
+import Library.Crypto.Hash;
+import Library.System.FileSystem;
+import Library.Net.HTTP;
+import Library.Core.Text.Strings;
 
 import ./DriveFile.btrc;
 import ./Timestamp.btrc;
@@ -51,22 +48,22 @@ class DriveCredentials {
         for line in Strings.split(FileSystem.readText(path), "\n") {
             string text = line.trim();
             if (text.startsWith("[")) {
-                inside = text.equals(f"[{remote}]");
+                inside = text == f"[{remote}]";
                 continue;
             }
             int equals = text.indexOf("=");
             if (!inside || equals <= 0) { continue; }
             string key = text.substring(0, equals).trim();
-            string value = text.substring(equals + 1, text.len() - equals - 1).trim();
-            if (key.equals("client_id")) { credentials.clientId = value; }
-            else if (key.equals("client_secret")) { credentials.clientSecret = value; }
-            else if (key.equals("token")) { credentials.refreshToken = JSONValue.parse(value).get("refresh_token").asString(); }
+            string value = text.substring(equals + 1, text.length - equals - 1).trim();
+            if (key == "client_id") { credentials.clientId = value; }
+            else if (key == "client_secret") { credentials.clientSecret = value; }
+            else if (key == "token") { credentials.refreshToken = JSONValue.parse(value).get("refresh_token").asString(); }
         }
         return credentials.clientId.isEmpty() || credentials.refreshToken.isEmpty() ? null : credentials;
     }
 
     class DriveCredentials? load(string path) {
-        JSONValue stored = JSONValue.readFile(path);
+        JSONValue stored = JSONValue.parse(Path.readAll(path));
         if (!stored.isObject() || !stored.get("refresh_token").isString()) { return null; }
         DriveCredentials credentials = DriveCredentials();
         credentials.clientId = stored.get("client_id").asString();
@@ -354,7 +351,7 @@ class DriveApi {
         }
         string range = asked.header("range");  // "bytes=0-41": 42 bytes are there; no header: none
         int dash = range.indexOf("-");
-        return dash < 0 ? 0LL : range.substring(dash + 1, range.len() - dash - 1).toLong() + 1LL;
+        return dash < 0 ? 0LL : range.substring(dash + 1, range.length - dash - 1).toLong() + 1LL;
     }
 
     // Send a file's content: a new file under `parent`, or new content for `id`. One of the two is empty.
@@ -368,7 +365,7 @@ class DriveApi {
         long long offset = 0LL;
         if (!kept.isEmpty() && FileSystem.exists(kept)) {
             Vector<string> lines = Strings.split(FileSystem.readText(kept), "\n");
-            if (lines.len >= 2 && lines.get(1) == mark) {
+            if (lines.length >= 2 && lines.get(1) == mark) {
                 offset = self.heldBy(lines.get(0), size);
                 if (self.landed != null) {
                     FileSystem.removeIfExists(kept);

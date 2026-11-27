@@ -38,7 +38,7 @@ class Planner {
     class string conflictName(string name, string machine, string date) {
         int dot = name.lastIndexOf(".");
         string stem = dot > 0 ? name.substring(0, dot) : name;
-        string extension = dot > 0 ? name.substring(dot, name.len() - dot) : "";
+        string extension = dot > 0 ? name.substring(dot, name.length - dot) : "";
         return f"{stem} (conflict {machine} {date}){extension}";
     }
 }
