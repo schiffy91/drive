@@ -11,14 +11,14 @@ let
     {
       rule = "a not-downloaded file is never handed to the kernel as it is";
       scenario = ../door;
-      mutation = cut "door/Door.btrc" ''probe.attribute("state").equals("cloud") && !self.unguarded;'' "false;";
+      mutation = cut "door/Door.btrc" ''probe.attribute("state") == "cloud" && !self.unguarded;'' "false;";
       at = "A read fetches its own range and nothing else";
       sees = "FAIL: machine: [ \"$(head -c 100 /mnt/drive/Media/big.bin | sha256sum)\"";
     }
     {
       rule = "a program reads only so much without a yes";
       scenario = ../readers;
-      mutation = cut "engine/Readers.btrc" ''return use.files.len > self.budgetFiles || use.bytes > self.budgetBytes ? "ask" : "ok";'' ''return "ok";'';
+      mutation = cut "engine/Readers.btrc" ''return use.files.length > self.budgetFiles || use.bytes > self.budgetBytes ? "ask" : "ok";'' ''return "ok";'';
       at = "With nobody to ask, a program that reads past its allowance is stopped there";
       sees = "FAIL: machine: expected failure, exit 0: cat /mnt/drive/Quiet/f*.bin";
     }
@@ -54,7 +54,7 @@ let
     {
       rule = "a file deleted here while its own new content is on its way stays deleted";
       scenario = ../writes;
-      mutation = cut "engine/Uploader.btrc" "if (self.flight != null && id.equals(self.flightId)) { return false; }" "";
+      mutation = cut "engine/Uploader.btrc" "if (self.flight != null && id == self.flightId) { return false; }" "";
       at = "A file deleted or renamed here while its new content is on its way is not taken for one the Drive changed";
       sees = "timed out waiting for drive status --runtime /run/drive-test | grep -q ' 0 changes to send' && ! test -e /mnt/drive/leaving.txt";
     }
@@ -89,7 +89,7 @@ let
     {
       rule = "a store in another format is not opened";
       scenario = ../refusals;
-      mutation = cut "store/Format.btrc" ''if (!written.equals(f"{StoreFormat.current()}"))'' "if (false)";
+      mutation = cut "store/Format.btrc" ''if (written != f"{StoreFormat.current()}")'' "if (false)";
       at = "A store in a format this client does not know";
       sees = "FAIL: machine: expected failure, exit";
     }
@@ -103,7 +103,7 @@ let
     {
       rule = "a piece that arrived is measured where it lies, not read into memory";
       scenario = ../pinning;
-      mutation = cut "remote/DriveApi.btrc" "FileSystem.stat(path).size == last - first + 1LL" "(long long)FileSystem.readBytes(path).length() == last - first + 1LL";
+      mutation = cut "remote/DriveApi.btrc" "FileSystem.stat(path).size == last - first + 1LL" "(long long)FileSystem.readBytes(path).length == last - first + 1LL";
       at = "A large pinned file arrives without the engine holding a piece of it in memory";
       sees = "FAIL: the engine's memory stayed far below one piece";
     }
@@ -117,7 +117,7 @@ let
     {
       rule = "starting reads the folders and does not look at each file";
       scenario = ../pinning;
-      mutation = cut "store/Store.btrc" ''for entry in StorePaths.kinds(path, true) {  // the folders alone, said by the listing: nothing is made or asked for each of the files'' ''for entry in StorePaths.kinds(path) { if (FileSystem.isSymlink(f"{path}/{entry.substring(1, entry.len() - 1)}") || !FileSystem.isDir(f"{path}/{entry.substring(1, entry.len() - 1)}")) { continue; }'';
+      mutation = cut "store/Store.btrc" ''for entry in StorePaths.kinds(path, true) {  // the folders alone, said by the listing: nothing is made or asked for each of the files'' ''for entry in StorePaths.kinds(path) { if (FileSystem.isSymlink(f"{path}/{entry.substring(1, entry.length - 1)}") || !FileSystem.isDir(f"{path}/{entry.substring(1, entry.length - 1)}")) { continue; }'';
       at = "An engine that starts reads the folders and does not look at each file";
       sees = "FAIL: with 3,000 files in one folder, starting took";
     }

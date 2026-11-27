@@ -71,9 +71,9 @@ class ConvergenceScenario {
     }
 }
 
-int main(int argc, char** argv) {
+int main(Vector<string> given) {
     try {
-        var lab = Lab(CLIArgs(argc, argv).require(0, "Supply VM descriptor"));
+        var lab = Lab(CLIArgs.from(given).require(0, "Supply VM descriptor"));
         Vector<string> seeds = [];
         for seed in lab.settings().get("seeds").elements() { seeds.push(seed.asString()); }
         ConvergenceScenario(lab.guest("machine"), seeds).check();

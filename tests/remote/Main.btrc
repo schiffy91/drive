@@ -294,9 +294,9 @@ class RemoteContract {
     }
 }
 
-int main(int argc, char** argv) {
+int main(Vector<string> given) {
     try {
-        CLIArgs args = CLIArgs(argc, argv);
+        CLIArgs args = CLIArgs.from(given);
         string usage = "usage: drive-remote-contract PORT SCRATCH CURL-ARGUMENTS";
         RemoteContract(args.require(0, usage), args.require(1, usage), args.require(2, usage)).run();
         print("PASS: the Drive API client");

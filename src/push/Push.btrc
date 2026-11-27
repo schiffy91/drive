@@ -126,11 +126,11 @@ class Push {
             if (!quiet) { Console.log(f"event {attributes.get("ce-type").asString()} {attributes.get("ce-subject").asString()} at {attributes.get("ce-time").asString()}"); }
             acknowledge.push(received.get("ackId"));
         }
-        if (acknowledge.size() > 0) {
+        if (acknowledge.length > 0) {
             JSONValue done = JSONValue.makeObject();
             done.set("ackIds", acknowledge);
             self.api.request("POST", f"https://pubsub.googleapis.com/v1/{self.subscriptionName()}:acknowledge", done.stringify());
         }
-        return acknowledge.size();
+        return acknowledge.length;
     }
 }

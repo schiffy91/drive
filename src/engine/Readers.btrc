@@ -36,7 +36,7 @@ class Readers {
 
     public Readers(string path) {
         self.path = path;
-        JSONValue stored = JSONValue.parse(Path.readAll(path));
+        JSONValue stored = Path.readJSON(path);
         for key in stored.keys() { self.decisions.put(key, stored.get(key).asString()); }
     }
 

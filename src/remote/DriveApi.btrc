@@ -63,7 +63,7 @@ class DriveCredentials {
     }
 
     class DriveCredentials? load(string path) {
-        JSONValue stored = JSONValue.parse(Path.readAll(path));
+        JSONValue stored = Path.readJSON(path);
         if (!stored.isObject() || !stored.get("refresh_token").isString()) { return null; }
         DriveCredentials credentials = DriveCredentials();
         credentials.clientId = stored.get("client_id").asString();
@@ -131,7 +131,7 @@ class DriveApi {
         if (!response.answered()) { return DriveError(DRIVE_NETWORK, 0, response.error); }
         string reason = "";
         JSONValue errors = JSONValue.parse(response.body).get("error").get("errors");
-        if (errors.isArray() && errors.size() > 0) { reason = errors.at(0).get("reason").asString(); }
+        if (errors.isArray() && errors.length > 0) { reason = errors.at(0).get("reason").asString(); }
         string message = JSONValue.parse(response.body).get("error").get("message").asString();
         if (message.isEmpty()) { message = "Drive refused the request"; }
         if (response.status == 401) { return DriveError(DRIVE_UNAUTHORIZED, 401, message); }

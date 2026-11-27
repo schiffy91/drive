@@ -27,7 +27,7 @@ class DriveFile {  // one entry of the Drive, as the API describes it
         file.id = value.get("id").asString();
         file.name = value.get("name").asString();
         JSONValue parents = value.get("parents");
-        if (parents.isArray() && parents.size() > 0) { file.parent = parents.at(0).asString(); }
+        if (parents.isArray() && parents.length > 0) { file.parent = parents.at(0).asString(); }
         file.mimeType = value.get("mimeType").asString();
         file.size = value.get("size").asString().toLong();
         long long modified = Timestamp.parse(value.get("modifiedTime").asString());

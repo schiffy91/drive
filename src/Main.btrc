@@ -521,9 +521,9 @@ class Drive {
     }
 }
 
-int main(int argc, char** argv) {
+int main(Vector<string> given) {
     try {
-        return Drive.run(CLIArgs(argc, argv));
+        return Drive.run(CLIArgs.from(given));
     } catch (string error) {
         Console.error(f"drive: {error}");
         return 1;

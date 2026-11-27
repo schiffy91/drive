@@ -52,13 +52,13 @@ class AskKeys implements IWindowKeyHandler {
     }
 }
 
-int main(int argc, char** argv) {
-    if (argc < 3) {
+int main(Vector<string> given) {
+    if (given.length < 2) {
         Console.error("usage: drive-ask READER LABEL");
         return 2;
     }
-    string reader = Strings.copy(argv[1]);
-    string label = Strings.copy(argv[2]);
+    string reader = given.get(0);
+    string label = given.get(1);
     string socket = Environment.get("DRIVE_RUNTIME", Environment.get("XDG_RUNTIME_DIR", "/run") + "/drive") + "/engine.sock";
     GUI.initialize();
     var actions = CallbackScope();

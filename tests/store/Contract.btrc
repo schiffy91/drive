@@ -117,9 +117,9 @@ class StoreContract {
     }
 }
 
-int main(int argc, char** argv) {
+int main(Vector<string> given) {
     try {
-        CLIArgs args = CLIArgs(argc, argv);
+        CLIArgs args = CLIArgs.from(given);
         StoreContract(args.require(0, "usage: drive-store-contract PORT SCRATCH"), args.require(1, "usage: drive-store-contract PORT SCRATCH")).run();
         print("PASS: the store follows the Drive");
         return 0;
