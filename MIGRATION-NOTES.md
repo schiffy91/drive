@@ -14,7 +14,7 @@ By hand:
 
 | Old | Now | Where |
 | --- | --- | --- |
-| `int main(int argc, char** argv)` with `CLIArgs(argc, argv)` | `int main(Vector<string> given)` with `CLIArgs.from(given)` (the constructor is private now) | `src/Main.btrc`, `src/testing/FakeDrive.btrc`, and the `Main.btrc` of 14 test scenarios |
+| `int main(int argc, char** argv)` with `CLIArgs(argc, argv)` | `int main(Vector<string> given)` with `CLIArgs.from(given)` (the constructor is private now) | `src/Main.btrc`, `src/testing/FakeDrive.btrc`, and 14 test programs under `tests/` |
 | `argc` / `argv[1]` / `argv[2]` | `given.length` / `given.get(0)` / `given.get(1)` | `src/ask/Ask.btrc` |
 | `JSONValue.size()` | `.length` | `src/push/Push.btrc`, `src/remote/DriveFile.btrc`, `src/remote/DriveApi.btrc` |
 | `JSONValue.readFile(path)` | `Path.readJSON(path)` | `src/engine/Readers.btrc`, `src/remote/DriveApi.btrc` |
