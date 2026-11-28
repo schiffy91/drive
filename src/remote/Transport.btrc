@@ -1,6 +1,5 @@
 import Library.System.FileSystem;
 import Library.System.Process;
-import Library.Core.Text.Strings;
 
 class TransportResponse {
     public int status = 0;  // 0: no answer, see error

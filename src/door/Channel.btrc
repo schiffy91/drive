@@ -1,4 +1,3 @@
-import Library.Core.Text.Strings;
 
 // One end of the socket between the door and the engine. Messages are single lines of words.
 class Channel {

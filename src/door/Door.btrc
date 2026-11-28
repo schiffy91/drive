@@ -4,7 +4,6 @@ import Library.System.FUSE.IUserspaceFileSystem;
 import Library.System.FUSE.Userspace;
 import Library.System.FUSE.UserspaceForwarding;
 import Library.System.FUSE.UserspaceRequest;
-import Library.Core.Text.Strings;
 
 import ../store/Format.btrc;
 import ../store/StoreFile.btrc;
