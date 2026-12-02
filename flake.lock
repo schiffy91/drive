@@ -7,11 +7,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795163540,
-        "narHash": "sha256-nHP4bJxuQ0APyIH2MPVbZFj5S3iUqRuAHNTQ56w3sJw=",
+        "lastModified": 1796223830,
+        "narHash": "sha256-gdXPPUCCeG0y6pqtAVz/i6b+Z10M+GDCV03v5+wRfDg=",
         "owner": "schiffy91",
         "repo": "btrc",
-        "rev": "5b17cbaf965141ba3cb7d3f381dd1672e3af9a58",
+        "rev": "013abdd313df7eacc9fa74179394f3735fc8cb60",
         "type": "github"
       },
       "original": {
