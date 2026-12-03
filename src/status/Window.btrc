@@ -17,7 +17,7 @@ class StatusRun implements IButtonAction {  // a button that runs a command; the
 
     public StatusRun(string command) { self.command = command; }
 
-    public void invoke() { UnixShell().run(self.command, logFailure=false); }
+    public @ui(blocking) void invoke() { UnixShell().run(self.command, logFailure=false); }
 }
 
 class StatusClose implements IButtonAction {
@@ -209,7 +209,7 @@ class StatusWindow implements IApplicationWork {
         self.timer = GUI.postAfter(1.0, self);
     }
 
-    public void run() {
+    public @ui(blocking) void run() {
         if (!self.window.isOpen()) {  // closed by its button, a key or the desktop
             GUI.requestQuit();
             return;
