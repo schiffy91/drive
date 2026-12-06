@@ -70,7 +70,10 @@ in {
   config = lib.mkIf cfg.enable {
     services.drive.statePaths = [ "/var/lib/drive" "${home}/.config/drive" ];
     services.drive.ignore = [ "*.part" "*.crdownload" "*.kate-swp" ".~lock.*" ".goutputstream-*" ".#*" ];  # other modules add their programs' names
-    environment.systemPackages = [ programs.drive ] ++ lib.optional cfg.tray programs.statusEntry;
+    environment.systemPackages = [ programs.drive ]
+      ++ lib.optional cfg.tray programs.statusEntry
+      ++ lib.optional (cfg.tray || (config.services.desktopManager.plasma6.enable or false)) programs.dolphinMenu;
+    environment.pathsToLink = lib.optional (cfg.tray || (config.services.desktopManager.plasma6.enable or false)) "/lib/qt-6/plugins";
     environment.sessionVariables = { DRIVE_RUNTIME = runtime; DRIVE_MOUNT = cfg.mountPoint; };
     systemd.tmpfiles.rules = [ "d /var/lib/drive 0755 root root -" "d ${cfg.store} 0700 ${cfg.user} ${cfg.group} -" ];
 

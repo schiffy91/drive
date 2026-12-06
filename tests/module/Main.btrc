@@ -54,6 +54,21 @@ class ModuleScenario {
         Check.that(self.machine.fail(f"ls {self.mount} 2>&1").contains("denied"), "the mount is the user's alone: even root is refused");
         Check.equal(self.machine.succeed(f"stat -c %a {self.store}").trim(), "700", "the store is closed to everyone else");
 
+        print("Dolphin's context menu offers pin and unpin only for folders under the mount");
+        string plugin = "/run/current-system/sw/lib/qt-6/plugins/kf6/kfileitemaction/drive-pin.so";
+        self.machine.succeed(f"test -f {plugin}");
+        self.machine.succeed(f"grep -aFq \"$(readlink -f $(which drive))\" {plugin}");
+        self.asUser("mkdir -p /fixture/user/Outside");
+        string actions = self.asUser(f"dolphin-menu-check --list {self.mount}/Docs").trim();
+        Check.equal(actions, "Keep downloaded\nDo not keep downloaded", "a folder under the mount offers both actions");
+        Check.equal(self.asUser("dolphin-menu-check --list /fixture/user/Outside").trim(), "", "a folder outside the mount shows neither");
+        Check.equal(self.asUser(f"dolphin-menu-check --list {self.mount}").trim(), "", "the mount root itself shows neither");
+        Check.equal(self.asUser(f"dolphin-menu-check --list {self.mount}/Docs/a.bin").trim(), "", "a regular file under the mount shows neither");
+        self.asUser(f"dolphin-menu-check --trigger 'Keep downloaded' {self.mount}/Docs");
+        self.machine.waitUntil("su - fixture -c 'drive pins' | grep -qx 'Docs'");
+        self.asUser(f"dolphin-menu-check --trigger 'Do not keep downloaded' {self.mount}/Docs");
+        self.machine.waitUntil("! su - fixture -c 'drive pins' | grep -qx 'Docs'");
+
         print("Either service can be killed and comes back");
         self.machine.succeed("systemctl kill --signal=KILL drive-engine.service");
         self.machine.waitUntil("su - fixture -c 'drive status' 2>/dev/null | grep -q 'door connected'");

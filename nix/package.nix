@@ -47,13 +47,22 @@ let
     icon = "${icons}/synced.svg";
     noDisplay = true;
   };
+  # Dolphin context menu plugin: offers "Keep downloaded" and "Do not keep downloaded" only for folders under the mount.
+  dolphinMenu = pkgs.stdenv.mkDerivation {
+    name = "drive-dolphin-menu";
+    src = ../src/menu;
+    nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.kdePackages.extra-cmake-modules ];
+    buildInputs = [ pkgs.kdePackages.qtbase pkgs.kdePackages.kcoreaddons pkgs.kdePackages.kio ];
+    cmakeFlags = [ "-DDRIVE_PROGRAM=${drive}/bin/drive" "-DKDE_INSTALL_PLUGINDIR=lib/qt-6/plugins" ];
+    dontWrapQtApps = true;
+  };
   showStatus = pkgs.writeShellScript "drive-show-status" ''
     # One window: a click while it is open does nothing. It is told where the engine is by the tray, not by the session.
     exec ${pkgs.systemd}/bin/systemd-run --user --collect --quiet --unit=drive-status \
       ''${DRIVE_RUNTIME:+--setenv=DRIVE_RUNTIME="$DRIVE_RUNTIME"} ''${DRIVE_MOUNT:+--setenv=DRIVE_MOUNT="$DRIVE_MOUNT"} ${status}/bin/drive-status
   '';
 in {
-  inherit ask drive icons status statusEntry;
+  inherit ask dolphinMenu drive icons status statusEntry;
   # The tray's program with its pictures, the window a click opens, and the commands its menu runs.
   tray = pkgs.runCommand "drive-tray" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
     makeWrapper ${tray}/bin/drive-tray $out/bin/drive-tray \

@@ -1,0 +1,11 @@
+{
+    "KPlugin": {
+        "Description": "Keep Google Drive folders downloaded from the file manager",
+        "Icon": "folder-download",
+        "MimeTypes": [
+            "inode/directory"
+        ],
+        "Name": "Google Drive"
+    },
+    "X-KDE-Show-In-Submenu": false
+}
