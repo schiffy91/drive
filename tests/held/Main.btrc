@@ -134,10 +134,41 @@ class HeldScenario {
         Check.that(self.held().contains("No deletions are waiting"), "and nothing is held any more");
     }
 
+    private void yesCoversOnlyHeld() {
+        for folder in ["Later", "After"] {
+            string id = self.drive.folder("root", folder);
+            for (int number = 1; number <= 5; number++) { self.drive.put(id, f"{folder}-{number}.sav", "save"); }
+        }
+        self.machine.waitUntil(f"test \"$(ls {self.mount}/Later | wc -l)\" = 5 && test \"$(ls {self.mount}/After | wc -l)\" = 5");
+
+        print("A yes with nothing held from the Drive never covers a later batch from the Drive");
+        self.drive.control("fail?count=100000&status=503");
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q '^offline'");
+        self.drive.drive("resume");
+        self.drive.control(f"delete?id={self.drive.id("Later")}");
+        self.drive.control("fail?count=0");
+        self.waits("on the Drive");
+        Check.equal(self.count("Later"), "5", "the later batch waits and nothing in it was removed");
+
+        print("A yes given while the Drive cannot be reached lets the waiting batch through, and no later one");
+        self.drive.control("fail?count=100000&status=503");
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q '^offline'");
+        self.drive.drive("resume");
+        self.drive.control("fail?count=0");
+        self.machine.waitUntil(f"! test -e {self.mount}/Later");
+        Check.that(self.held().contains("No deletions are waiting"), "the waiting batch went through once the Drive answered");
+        self.drive.control(f"delete?id={self.drive.id("After")}");
+        self.waits("on the Drive");
+        Check.equal(self.count("After"), "5", "and the next batch from the Drive waits again");
+        self.drive.drive("resume");
+        self.machine.waitUntil(f"! test -e {self.mount}/After");
+    }
+
     public void check() {
         self.prepare();
         self.acrossRestart();
         self.acrossReboot();
+        self.yesCoversOnlyHeld();
     }
 }
 

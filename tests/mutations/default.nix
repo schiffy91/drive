@@ -73,6 +73,13 @@ let
       sees = "timed out waiting for drive held --runtime /run/drive-test | grep -q 'on the Drive$'";
     }
     {
+      rule = "a yes to held deletions never covers a later batch from the Drive";
+      scenario = ../held;
+      mutation = cut "engine/Mirror.btrc" "if (self.braked) { self.allowDeletions = true; }" "self.allowDeletions = true;";
+      at = "A yes with nothing held from the Drive never covers a later batch from the Drive";
+      sees = "timed out waiting for drive held --runtime /run/drive-test | grep -q 'on the Drive$'";
+    }
+    {
       rule = "only what the Drive calls removed or trashed is taken for a deletion";
       scenario = ../refusals;
       mutation = cut "engine/Mirror.btrc" "return change.removed || (file != null && file.trashed);" "return change.removed || file == null || file.trashed;";

@@ -26,6 +26,11 @@ class Mirror {
         self.streak = store.streak();  // a batch that was being read when the last engine stopped
     }
 
+    public void resume() {
+        if (self.braked) { self.allowDeletions = true; }  // a yes covers only the batch that is waiting
+        self.braked = false;
+    }
+
     private string why() {
         DriveError? failure = self.api.failure;
         return failure == null ? "no reason given" : failure.describe();

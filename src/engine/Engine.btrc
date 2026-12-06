@@ -505,7 +505,7 @@ class Engine {
         }
         if (words.length == 1 && words.get(0) == "resume") {  // the waiting deletions may go, in both directions
             self.uploader.resume();
-            self.mirror.allowDeletions = true;
+            self.mirror.resume();
             self.due = 0LL;
             return "ok\n";
         }
