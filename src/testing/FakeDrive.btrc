@@ -53,6 +53,7 @@ class FakeDrive {
     private int lost = 0;  // uploads to carry out and then answer with an error, as when the answer never arrives
     private int lostStatus = 400;
     private string stallOn = "";  // "upload" or "download": the next one waits before it is answered, so a test can stop the client in the middle
+    private string stallTarget = "";  // optional file name or id to stall
     private int stallSeconds = 0;
     private int slowMilliseconds = 0;  // delayed requests wait this long without blocking other requests
     private string slowOn = "upload";  // "upload", "update", "download", or "list"
@@ -253,8 +254,9 @@ class FakeDrive {
     private HTTPResponse content(HTTPRequest request, FakeEntry entry) {
         HTTPResponse? refused = self.maybeRefuse("download", entry.file.name, entry.file.id);
         if (refused != null) { return refused; }
-        if (self.stallOn == "download") {
+        if (self.stallOn == "download" && (self.stallTarget.isEmpty() || self.stallTarget == entry.file.name || self.stallTarget == entry.file.id)) {
             self.stallOn = "";
+            self.stallTarget = "";
             self.delayMs = self.stallSeconds * 1000;
         } else if (self.slowOn == "download" && self.slowMilliseconds > 0) {
             self.delayMs = self.slowMilliseconds;
@@ -435,6 +437,7 @@ class FakeDrive {
             self.shortBytes = query.getOrDefault("bytes", "0").toInt();
         } else if (action == "stall") {
             self.stallOn = query.getOrDefault("on", "upload");
+            self.stallTarget = query.getOrDefault("target", "");
             self.stallSeconds = query.getOrDefault("seconds", "5").toInt();
         } else if (action == "slow") {
             self.slowMilliseconds = query.getOrDefault("milliseconds", "0").toInt();

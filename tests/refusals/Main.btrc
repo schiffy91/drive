@@ -164,7 +164,7 @@ class RefusalScenario {
         self.waitsFor("^offline");
         int slowest = 0;
         for (int look = 0; look < 8; look++) {
-            var took = self.machine.succeed(f"start=$(date +%s%N); drive status --runtime {self.drive.runtime} > /tmp/busy-status; echo $(( ($(date +%s%N) - start) / 1000000 ))").trim().toInt();
+            var took = self.machine.succeed(f"start=$(date +%s%N); drive status --runtime {self.drive.runtime} > /tmp/busy-status 2>&1 || true; echo $(( ($(date +%s%N) - start) / 1000000 ))").trim().toInt();
             if (took > slowest) { slowest = took; }
             Check.that(self.machine.succeed("cat /tmp/busy-status").startsWith("offline"), "the engine itself answers, and says it cannot reach the Drive");
             self.machine.succeed("sleep 1");

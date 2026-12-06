@@ -112,6 +112,24 @@ class DriveSending {
     public TransportFlight? flight = null;
 }
 
+// A ranged download running beside its caller: `downloading` says whether its curl is still running,
+// and `downloaded` reads what it came to.
+class DriveDownloading {
+    public string id = "";
+    public long long first = 0LL;
+    public long long last = 0LL;
+    public string path = "";
+    public bool reauthorized = false;
+    public TransportFlight? flight = null;
+}
+
+// Several whole-file downloads running together beside their caller.
+class DriveBatchDownloading {
+    public Vector<string> ids = [];
+    public Vector<string> paths = [];
+    public TransportFlight? flight = null;
+}
+
 class DriveApi {
     private Transport transport;
     private DriveCredentials credentials;
@@ -332,29 +350,119 @@ class DriveApi {
         return response.status;
     }
 
+    private bool completeRange(string path, long long first, long long last) {
+        return FileSystem.stat(path).size == last - first + 1LL;  // a cut-off transfer still answers 206
+    }
+
     // Bytes first..last of a file's content into `path`. False leaves `failure` set.
     public bool download(string id, long long first, long long last, string path) {
         for (int attempt = 0; attempt < self.attempts; attempt++) {
             TransportResponse? response = self.exchange(1, "GET", f"{self.files()}/{HTTPUrl.encode(id)}?alt=media", [f"Range: bytes={first}-{last}"], "", path);
             if (response == null) { return false; }
-            if (FileSystem.stat(path).size == last - first + 1LL) { return true; }  // a cut-off transfer still answers 206
+            if (self.completeRange(path, first, last)) { return true; }
             self.fail(DRIVE_NETWORK, response.status, "the transfer ended early");
         }
         return false;
     }
 
+    // The same ranged download begun and left to run beside the caller.
+    public DriveDownloading? beginDownload(string id, long long first, long long last, string path) {
+        if (!self.waits && MonotonicClock.milliseconds() < self.quietUntil) { return null; }
+        if (!self.authorize()) { return null; }
+        DriveDownloading going = DriveDownloading();
+        going.id = id;
+        going.first = first;
+        going.last = last;
+        going.path = path;
+        going.flight = self.transport.beginDownload(f"{self.files()}/{HTTPUrl.encode(id)}?alt=media", self.headers([f"Range: bytes={first}-{last}"]), path);
+        return going;
+    }
+
+    public bool downloading(DriveDownloading going) {
+        TransportFlight? flight = going.flight;
+        return flight != null && self.transport.flying(flight);
+    }
+
+    // 1: full range arrived cleanly; 0: access token refreshed and restarted (still flying); -1: failed (`failure` set).
+    public int downloaded(DriveDownloading going) {
+        TransportFlight? flight = going.flight;
+        if (flight == null) { return -1; }
+        TransportResponse response = self.transport.landedDownload(flight);
+        going.flight = null;
+        if (response.ok()) {
+            self.failure = null;
+            self.strikes = 0;
+            if (self.completeRange(going.path, going.first, going.last)) { return 1; }
+            self.fail(DRIVE_NETWORK, response.status, "the transfer ended early");
+            return -1;
+        }
+        if (response.answered() && FileSystem.exists(going.path)) { response.body = FileSystem.readText(going.path); }
+        DriveError error = self.classify(response);
+        self.failure = error;
+        if (error.kind == DRIVE_UNAUTHORIZED && !going.reauthorized) {
+            going.reauthorized = true;
+            self.accessToken = "";
+            if (self.authorize()) {
+                going.flight = self.transport.beginDownload(f"{self.files()}/{HTTPUrl.encode(going.id)}?alt=media", self.headers([f"Range: bytes={going.first}-{going.last}"]), going.path);
+                return 0;
+            }
+            return -1;
+        }
+        if (error.transient()) { self.pause(0, response); }
+        return -1;
+    }
+
+    public void abandonDownload(DriveDownloading going) {
+        TransportFlight? flight = going.flight;
+        if (flight != null) { self.transport.abandon(flight); }
+        going.flight = null;
+    }
+
     // The whole content of several files, each into its path, in one go. True for each that arrived with a
     // plain yes; the others are left to be asked for one at a time, which is where a refusal gets its reason.
-    public Vector<bool> downloadWhole(Vector<string> ids, Vector<string> paths) {
+    public DriveBatchDownloading? beginDownloadWhole(Vector<string> ids, Vector<string> paths) {
+        if (!self.waits && MonotonicClock.milliseconds() < self.quietUntil) { return null; }
+        if (!self.authorize()) { return null; }
+        Vector<string> urls = [];
+        for id in ids { urls.push(f"{self.files()}/{HTTPUrl.encode(id)}?alt=media"); }
+        DriveBatchDownloading going = DriveBatchDownloading();
+        going.ids = ids;
+        going.paths = paths;
+        going.flight = self.transport.beginDownloadSeveral(urls, self.headers([]), paths);
+        return going;
+    }
+
+    public bool downloadingBatch(DriveBatchDownloading going) {
+        TransportFlight? flight = going.flight;
+        return flight != null && self.transport.flying(flight);
+    }
+
+    public Vector<bool> downloadedBatch(DriveBatchDownloading going) {
         Vector<bool> arrived = [];
-        if (!self.authorize()) {
+        TransportFlight? flight = going.flight;
+        going.flight = null;
+        if (flight == null) {
+            for id in going.ids { arrived.push(false); }
+            return arrived;
+        }
+        for status in self.transport.landedDownloadSeveral(flight) { arrived.push(status == 200); }
+        return arrived;
+    }
+
+    public void abandonBatch(DriveBatchDownloading going) {
+        TransportFlight? flight = going.flight;
+        if (flight != null) { self.transport.abandon(flight); }
+        going.flight = null;
+    }
+
+    public Vector<bool> downloadWhole(Vector<string> ids, Vector<string> paths) {
+        DriveBatchDownloading? going = self.beginDownloadWhole(ids, paths);
+        if (going == null) {
+            Vector<bool> arrived = [];
             for id in ids { arrived.push(false); }
             return arrived;
         }
-        Vector<string> urls = [];
-        for id in ids { urls.push(f"{self.files()}/{HTTPUrl.encode(id)}?alt=media"); }
-        for status in self.transport.downloadSeveral(urls, self.headers([]), paths) { arrived.push(status == 200); }
-        return arrived;
+        return self.downloadedBatch(going);
     }
 
     public DriveFile? createFolder(string parent, string name) {

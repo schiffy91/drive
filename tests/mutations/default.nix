@@ -136,6 +136,20 @@ let
       sees = "FAIL: the engine's memory stayed far below one piece";
     }
     {
+      rule = "a download runs beside the engine so reads and commands are answered during it";
+      scenario = ../pinning;
+      mutation = cut "engine/Engine.btrc" "if (outcome.isEmpty()) {  // leave the download running beside the engine" "while (outcome.isEmpty()) { Timer.sleepMillis(20); outcome = self.pollFetch(flight); } if (false) {";
+      at = "A download runs beside the engine, and reads and commands are answered while it is on its way";
+      sees = "FAIL: machine: timeout 2 drive status";
+    }
+    {
+      rule = "the listing of the whole Drive runs a page at a time between looks at the door and commands";
+      scenario = ../pinning;
+      mutation = cut "engine/Engine.btrc" "more = self.mirror.buildStep();  // one page at a time: the door and commands are answered between pages" "more = 1; while (more == 1) { more = self.mirror.buildStep(); }";
+      at = "A listing of the whole Drive runs a page at a time, and the mount and commands are answered between pages";
+      sees = "FAIL: machine: timeout 2 drive status";
+    }
+    {
       rule = "the engine does not sleep on its one thread while the Drive says later";
       scenario = ../refusals;
       mutation = cut "Main.btrc" "api.waits = false;" "api.waits = true;";

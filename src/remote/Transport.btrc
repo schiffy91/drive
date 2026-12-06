@@ -14,7 +14,7 @@ class TransportResponse {
     public string header(string name) { return self.headers.getOrDefault(name.toLower(), ""); }
 }
 
-// An upload that goes on beside its caller: the curl that carries it, and the files its answer comes in.
+// A transfer that goes on beside its caller: the curl that carries it, and the files its answer comes in.
 class TransportFlight {
     public BackgroundProcess process;
     public string request = "";
@@ -22,6 +22,7 @@ class TransportFlight {
     public string bodyFile = "";
     public string statusFile = "";
     public string errorFile = "";
+    public Vector<string> paths = [];
 
     public TransportFlight(BackgroundProcess process) { self.process = process; }
 }
@@ -95,7 +96,7 @@ class Transport {  // one curl process per request
         return self.finish(ran, request, headerFile, bodyFile, true);
     }
 
-    public TransportResponse download(string url, Vector<string> headers, string path) {  // check the status before trusting the file
+    public TransportFlight beginDownload(string url, Vector<string> headers, string path) {
         string headerFile = self.temporary("headers");
         string request = self.sealed([url], headers);
         Vector<string> arguments = self.arguments("GET", request, headerFile);
@@ -105,13 +106,35 @@ class Transport {  // one curl process per request
         arguments.push(Strings.fromInt(self.stallSeconds));
         arguments.push("--output");
         arguments.push(path);
-        ExecResult ran = ChildProcess.run("curl", arguments);
-        return self.finish(ran, request, headerFile, path, false);
+        string statusFile = self.temporary("status");
+        string errorFile = self.temporary("errors");
+        Vector<string> script = ["-c", "status=$1; errors=$2; shift 2; curl \"$@\" > \"$status\" 2> \"$errors\"", "sh", statusFile, errorFile];
+        script.extend(arguments);
+        TransportFlight flight = TransportFlight(BackgroundProcess.start("sh", script, killOnDrop=true));
+        flight.request = request;
+        flight.headerFile = headerFile;
+        flight.bodyFile = path;
+        flight.statusFile = statusFile;
+        flight.errorFile = errorFile;
+        return flight;
     }
 
-    // Several whole files at once, over one connection where the server allows it. The status of each, in the
-    // order given; 0 for one that got no answer. A file is only to be trusted when its status says so.
-    public Vector<int> downloadSeveral(Vector<string> urls, Vector<string> headers, Vector<string> paths) {
+    public TransportResponse landedDownload(TransportFlight flight) {
+        int code = flight.process.wait();
+        string status = FileSystem.exists(flight.statusFile) ? FileSystem.readText(flight.statusFile) : "";
+        string errors = FileSystem.exists(flight.errorFile) ? FileSystem.readText(flight.errorFile) : "";
+        FileSystem.removeIfExists(flight.statusFile);
+        FileSystem.removeIfExists(flight.errorFile);
+        return self.finish(ExecResult(code, status, errors, "curl"), flight.request, flight.headerFile, flight.bodyFile, false);
+    }
+
+    public TransportResponse download(string url, Vector<string> headers, string path) {  // check the status before trusting the file
+        return self.landedDownload(self.beginDownload(url, headers, path));
+    }
+
+    // Several whole files at once, beside the caller. The status of each, in the order given;
+    // 0 for one that got no answer. A file is only to be trusted when its status says so.
+    public TransportFlight beginDownloadSeveral(Vector<string> urls, Vector<string> headers, Vector<string> paths) {
         Vector<string> arguments = ["-sS", "--proto", "=http,https", "--parallel", "--parallel-max", Strings.fromInt(urls.length), "--write-out", "%{http_code} %{filename_effective}\n", "--speed-limit", "1", "--speed-time", Strings.fromInt(self.stallSeconds)];
         string request = self.sealed(urls, headers);
         arguments.push("--config");
@@ -120,16 +143,36 @@ class Transport {  // one curl process per request
             arguments.push("--output");
             arguments.push(path);
         }
-        ExecResult ran = ChildProcess.run("curl", arguments);
-        FileSystem.removeIfExists(request);
+        string statusFile = self.temporary("status");
+        string errorFile = self.temporary("errors");
+        Vector<string> script = ["-c", "status=$1; errors=$2; shift 2; curl \"$@\" > \"$status\" 2> \"$errors\"", "sh", statusFile, errorFile];
+        script.extend(arguments);
+        TransportFlight flight = TransportFlight(BackgroundProcess.start("sh", script, killOnDrop=true));
+        flight.request = request;
+        flight.statusFile = statusFile;
+        flight.errorFile = errorFile;
+        flight.paths = paths;
+        return flight;
+    }
+
+    public Vector<int> landedDownloadSeveral(TransportFlight flight) {
+        flight.process.wait();
+        string out = FileSystem.exists(flight.statusFile) ? FileSystem.readText(flight.statusFile) : "";
+        FileSystem.removeIfExists(flight.statusFile);
+        FileSystem.removeIfExists(flight.errorFile);
+        FileSystem.removeIfExists(flight.request);
         Map<string, int> answered = {};
-        for line in Strings.split(ran.stdout(), "\n") {
+        for line in Strings.split(out, "\n") {
             int space = line.indexOf(" ");
             if (space > 0) { answered.put(line.substring(space + 1, line.length - space - 1).trim(), line.substring(0, space).toInt()); }
         }
         Vector<int> statuses = [];
-        for path in paths { statuses.push(answered.getOrDefault(path, 0)); }
+        for path in flight.paths { statuses.push(answered.getOrDefault(path, 0)); }
         return statuses;
+    }
+
+    public Vector<int> downloadSeveral(Vector<string> urls, Vector<string> headers, Vector<string> paths) {
+        return self.landedDownloadSeveral(self.beginDownloadSeveral(urls, headers, paths));
     }
 
     // The file from `offset` on, sent by a curl that runs beside the caller. curl resumes no HTTP upload by
@@ -181,7 +224,12 @@ class Transport {  // one curl process per request
 
     public void abandon(TransportFlight flight) {  // its curl is stopped and nothing of it is kept
         flight.process.stop();
-        for file in [flight.statusFile, flight.errorFile, flight.request, flight.headerFile, flight.bodyFile] { FileSystem.removeIfExists(file); }
+        for file in [flight.statusFile, flight.errorFile, flight.request, flight.headerFile, flight.bodyFile] {
+            if (!file.isEmpty()) { FileSystem.removeIfExists(file); }
+        }
+        for path in flight.paths {
+            if (!path.isEmpty()) { FileSystem.removeIfExists(path); }
+        }
     }
 
     public TransportResponse upload(string method, string url, Vector<string> headers, string path, long long offset = 0LL) {

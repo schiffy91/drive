@@ -196,6 +196,86 @@ class PinningScenario {
         Check.that(self.machine.fail(f"drive verify Adopt --mount {self.mount} --runtime {self.drive.runtime} 2>&1").contains("differs from the Drive: " + self.mount + "/Adopt/z.bin"), "and the check by contents names the file whose contents are not the Drive's");
     }
 
+    // Downloads (a pinned piece, a small-file batch, and a read's range) run beside the engine,
+    // so commands and reads of other files never wait behind a slow transfer.
+    private void whileDownloading() {
+        print("A download runs beside the engine, and reads and commands are answered while it is on its way");
+        self.drive.drive("pause");
+        string pinned = self.drive.id("Pinned");
+        string loose = self.drive.id("Loose");
+        self.drive.put(pinned, "slow-pin.bin", "p1");
+        self.drive.put(loose, "quick-during-pin.bin", "l1");
+        self.machine.waitUntil(f"test -e {self.mount}/Pinned/slow-pin.bin && test -e {self.mount}/Loose/quick-during-pin.bin");
+        string slowPinId = self.drive.id("Pinned/slow-pin.bin");
+        self.drive.control("log?clear=1");
+        self.drive.control("stall?on=download&seconds=8&target=slow-pin.bin");
+        self.drive.drive("unpause");
+        self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/log' | grep -q 'GET /drive/v3/files/{slowPinId}'", 30);
+        string statusPin = self.machine.succeed(f"timeout 2 drive status --runtime {self.drive.runtime}");
+        Check.that(statusPin.startsWith("online") && !statusPin.contains("busy with one transfer") && !statusPin.contains(" 0 to download"), f"drive status answers while a pinned download is on its way: {statusPin.trim()}");
+        self.machine.succeed(f"timeout 2 cmp {self.mount}/Loose/quick-during-pin.bin {self.drive.source}/l1");
+        Check.equal(self.drive.state("Pinned/slow-pin.bin"), "cloud", "another file was read while the pinned piece was still on its way");
+        self.machine.waitUntil(f"test \"$(getfattr --absolute-names -n user.drive.state --only-values {self.drive.store}/tree/Pinned/slow-pin.bin)\" = local", 30);
+        self.machine.succeed(f"cmp {self.mount}/Pinned/slow-pin.bin {self.drive.source}/p1");
+
+        // A small-file pinned batch also runs beside the engine.
+        self.drive.drive("pause");
+        self.drive.put(pinned, "batch-slow-a.bin", "p2");
+        self.drive.put(pinned, "batch-slow-b.bin", "p3");
+        self.drive.put(loose, "quick-during-batch.bin", "l2");
+        self.machine.waitUntil(f"test -e {self.mount}/Pinned/batch-slow-b.bin && test -e {self.mount}/Loose/quick-during-batch.bin");
+        string batchId = self.drive.id("Pinned/batch-slow-a.bin");
+        self.drive.control("log?clear=1");
+        self.drive.control("stall?on=download&seconds=6&target=batch-slow-a.bin");
+        self.drive.drive("unpause");
+        self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/log' | grep -q 'GET /drive/v3/files/{batchId}'", 30);
+        string statusBatch = self.machine.succeed(f"timeout 2 drive status --runtime {self.drive.runtime}");
+        Check.that(statusBatch.startsWith("online") && !statusBatch.contains("busy with one transfer"), f"drive status answers while a small-file batch is on its way: {statusBatch.trim()}");
+        self.machine.succeed(f"timeout 2 cmp {self.mount}/Loose/quick-during-batch.bin {self.drive.source}/l2");
+        Check.equal(self.drive.state("Pinned/batch-slow-a.bin"), "cloud", "a read finished while a small-file pinned batch was still on its way");
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q ' 0 to download'", 30);
+
+        // One program's read range stalled in flight does not block drive status or another program's read.
+        self.drive.put(loose, "slow-read.bin", "l3");
+        self.drive.put(loose, "fast-read.bin", "l1");
+        self.machine.waitUntil(f"test -e {self.mount}/Loose/slow-read.bin && test -e {self.mount}/Loose/fast-read.bin");
+        string slowReadId = self.drive.id("Loose/slow-read.bin");
+        self.drive.control("log?clear=1");
+        self.drive.control("stall?on=download&seconds=8&target=slow-read.bin");
+        self.machine.succeed(f"rm -f /tmp/slow-read-ok && systemd-run --unit slow-reader --collect /run/current-system/sw/bin/sh -c '/run/current-system/sw/bin/cmp {self.mount}/Loose/slow-read.bin {self.drive.source}/l3 && /run/current-system/sw/bin/touch /tmp/slow-read-ok'");
+        self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/log' | grep -q 'GET /drive/v3/files/{slowReadId}'", 30);
+        string statusRead = self.machine.succeed(f"timeout 2 drive status --runtime {self.drive.runtime}");
+        Check.that(statusRead.startsWith("online") && !statusRead.contains("busy with one transfer"), f"drive status answers while a read range is on its way: {statusRead.trim()}");
+        self.machine.succeed(f"timeout 2 cmp {self.mount}/Loose/fast-read.bin {self.drive.source}/l1");
+        Check.equal(self.drive.state("Loose/slow-read.bin"), "cloud", "a second read finished while the first read's range was still on its way");
+        self.machine.waitUntil("test -e /tmp/slow-read-ok", 30);
+        Check.equal(self.drive.state("Loose/slow-read.bin"), "local", "and the first read completed whole");
+    }
+
+    // A whole-Drive listing runs one page at a time so commands and reads are answered between pages.
+    private void whileListing() {
+        print("A listing of the whole Drive runs a page at a time, and the mount and commands are answered between pages");
+        string loose = self.drive.id("Loose");
+        self.drive.put(loose, "during-list.bin", "l3");
+        self.machine.waitUntil(f"test -e {self.mount}/Loose/during-list.bin");
+        self.drive.stop("drive-engine");
+        self.machine.succeed(f"rm -f {self.drive.store}/position");
+        self.drive.control("log?clear=1");
+        self.drive.control("page?size=2");
+        self.drive.control("slow?milliseconds=500&on=list");
+        self.machine.succeed(f"systemd-run --unit {self.drive.unit}-engine --collect drive engine --store {self.drive.store} --runtime {self.drive.runtime} --credentials /var/lib/drive-test/credentials.json --api {self.drive.fake} --chunk 65536 --follow 1 {self.engine}");
+        self.machine.waitUntil(f"test -S {self.drive.runtime}/engine.sock && curl -sS -X POST '{self.drive.fake}/__control/log' | grep -q 'GET /drive/v3/files$'", 30);
+        string duringList = self.machine.succeed(f"timeout 2 drive status --runtime {self.drive.runtime}");
+        Check.that(duringList.startsWith("online") && duringList.contains("listing the Drive") && !duringList.contains("busy with one transfer"), f"drive status answers between pages of a whole-Drive listing: {duringList.trim()}");
+        self.machine.succeed(f"timeout 3 cmp {self.mount}/Loose/during-list.bin {self.drive.source}/l3");
+        string stillListing = self.machine.succeed(f"timeout 2 drive status --runtime {self.drive.runtime}");
+        Check.that(stillListing.contains("listing the Drive"), f"a cloud read finished while the whole-Drive listing was still running: {stillListing.trim()}");
+        self.drive.control("slow?milliseconds=0");
+        self.drive.control("page?size=1000");
+        self.machine.waitUntil(f"test -s {self.drive.store}/position && ! drive status --runtime {self.drive.runtime} | grep -q 'listing the Drive'", 60);
+        self.drive.connected();
+    }
+
     // Starting reads the tree's folders. It used to ask the kernel twice about every file as well, which on
     // a store of 400,000 files was nine of the eleven seconds before the engine answered anything.
     private void startsWithoutLookingAtEachFile() {
@@ -223,6 +303,8 @@ class PinningScenario {
         self.givenBack();
         self.adopted();
         self.verified();
+        self.whileDownloading();
+        self.whileListing();
         self.startsWithoutLookingAtEachFile();
     }
 }

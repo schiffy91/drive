@@ -290,8 +290,7 @@ class Drive {
         Console.write(engine.receive());
     }
 
-    // The engine answers between transfers. In the middle of one long transfer it says nothing, and what it last
-    // wrote down is said for it, in the same words.
+    // Ask the running engine for its status.
     class void status(CLICommandLine options) {
         Channel? engine = Channel.connect(Drive.runtime(options) + "/engine.sock");
         if (engine == null) {  // not listening yet, or not there
@@ -303,12 +302,8 @@ class Drive {
         if (!engine.send("status")) { throw "The engine is not running"; }  // on the connection just made: a second one would cost the engine a turn
         Channel.wait(engine.handle(), -1, -1, 3000);
         string answer = engine.receive().trim();
-        if (!answer.isEmpty()) {
-            Console.log(answer);
-            return;
-        }
-        DriveProgress last = DriveProgress.read(Drive.runtime(options));
-        Console.log(f"busy with one transfer; before it: {last.online ? "online" : last.signInRefused ? "sign-in refused" : "offline"}, door {last.door ? "connected" : "absent"}, {last.folders} folders, {last.asking} waiting, {last.sending} changes to send{last.driveFull ? " (the Drive is full)" : ""}, {last.files} to download{last.diskFull ? " (no room on the disk)" : ""}{last.held ? ", deletions held" : ""}");
+        if (answer.isEmpty()) { throw "The engine did not answer in time"; }
+        Console.log(answer);
     }
 
     // How much each kept folder holds, by walking it; `--save` leaves the numbers where the status window reads them.

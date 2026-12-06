@@ -26,6 +26,13 @@ class Mirror {
     private Vector<string> pendingGone = [];  // deletions discovered by a catch-up listing, waiting for a yes
     private string pendingPosition = "";  // feed position that accompanies `pendingGone`
     private int streak = 0;  // deletions taken from the feed since the store was last current: a batch is counted whole, however many pages it comes in
+    private bool listing = false;  // currently reading the whole Drive a page at a time
+    private bool listReconcile = false;  // true when the listing is a far-behind catch-up (deletions go through the brake)
+    private string listRoot = "";
+    private string listStart = "";
+    private string listToken = "";
+    public int listPages = 0;  // pages read so far in the current whole-Drive listing
+    private Map<string, Vector<DriveFile>> listChildren = {};
 
     public Mirror(DriveApi api, Store store) {
         self.api = api;
@@ -40,57 +47,76 @@ class Mirror {
 
     public bool farBehind() { return self.catchupPages > 0 && self.feedPages * 2 >= self.catchupPages; }
 
+    public bool listingWhole() { return self.listing; }
+
+    private void resetListing() {
+        self.listing = false;
+        self.listReconcile = false;
+        self.listRoot = "";
+        self.listStart = "";
+        self.listToken = "";
+        self.listPages = 0;
+        self.listChildren.clear();
+    }
+
     private string why() {
         DriveError? failure = self.api.failure;
         return failure == null ? "no reason given" : failure.describe();
     }
 
-    // The whole Drive into an empty store. The feed position is taken first, so nothing that changes meanwhile is lost.
+    // The whole Drive into an empty store, for one-shot commands. The feed position is taken first, so nothing that changes meanwhile is lost.
     public void build() {
         bool waited = self.api.waits;
-        self.api.waits = true;  // a listing of the whole Drive is not started over for one busy answer
-        try { self.list(); } catch (string error) {
+        self.api.waits = true;
+        try {
+            int outcome = 1;
+            while (outcome == 1) { outcome = self.buildStep(); }
+            if (outcome == -1) { throw f"The listing stopped: {self.why()}"; }
+            if (outcome == -4) { throw "Cannot record the change feed position"; }
+        } catch (string error) {
             self.api.waits = waited;
             throw error;
         }
         self.api.waits = waited;
     }
 
-    private void list() {
-        string? root = self.api.rootId();
-        string? start = self.api.startToken();
-        if (root == null || start == null) { throw f"Cannot reach the Drive: {self.why()}"; }
-        self.store.adoptRoot(root);
-        Map<string, Vector<DriveFile>> children = {};
-        string token = "";
-        while (true) {
-            DriveListing? page = self.api.list(token);
-            if (page == null) { throw f"The listing stopped: {self.why()}"; }
-            for file in page.files {
-                if (file.parent.isEmpty()) {
-                    self.store.skipped++;
-                    continue;
-                }
-                if (!children.has(file.parent)) { children.put(file.parent, []); }
-                children.get(file.parent).push(file);
+    // One page of a whole-Drive listing: 0 done, 1 more pages to read, -1 Drive unreachable, -2 deletions held, -4 disk full.
+    public int buildStep() {
+        if (!self.store.canWrite()) { return -4; }
+        if (!self.listing) {
+            if (self.listRoot.isEmpty()) {
+                string? root = self.api.rootId();
+                if (root == null) { return -1; }
+                self.listRoot = root;
             }
-            token = page.next;
-            if (token.isEmpty()) { break; }
-        }
-        Vector<string> waiting = [root];  // folders whose contents are still to be made
-        int reached = 0;
-        while (waiting.length > 0) {
-            string folder = waiting.pop();
-            if (!children.has(folder)) { continue; }
-            for file in children.get(folder) {
-                if (self.store.knows(file.id)) { self.renew(file); }  // a store that is read again keeps what changed here
-                else if (self.store.add(file)) { reached++; }
-                if (file.isFolder()) { waiting.push(file.id); }
+            if (self.listStart.isEmpty()) {
+                string? start = self.api.startToken();
+                if (start == null) { return -1; }
+                self.listStart = start;
             }
-            children.remove(folder);
+            self.listing = true;
+            self.listToken = "";
+            self.listPages = 0;
+            self.listChildren.clear();
         }
-        for orphans in children.values() { self.store.skipped += orphans.length; }  // under folders that are not in the tree
-        if (!self.store.setPosition(start)) { throw "Cannot record the change feed position"; }
+        DriveListing? page = self.api.list(self.listToken);
+        if (page == null) {
+            DriveError? failure = self.api.failure;
+            if (failure != null && !failure.transient() && failure.kind != DRIVE_UNAUTHORIZED) { self.resetListing(); }
+            return -1;
+        }
+        self.listPages++;
+        for file in page.files {
+            if (file.parent.isEmpty()) {
+                self.store.skipped++;
+                continue;
+            }
+            if (!self.listChildren.has(file.parent)) { self.listChildren.put(file.parent, []); }
+            self.listChildren.get(file.parent).push(file);
+        }
+        self.listToken = page.next;
+        if (!self.listToken.isEmpty()) { return 1; }
+        return self.finishListing();
     }
 
     private bool deletes(DriveChange change) {  // only what the Drive says in so many words
@@ -126,29 +152,14 @@ class Mirror {
         return !file.parent.isEmpty() && self.store.add(file);
     }
 
-    // Catch up when far behind by listing the whole Drive and reconciling deletions through the delete brake.
-    // Same return contract as `step()`: 0 current, -1 Drive unreachable, -2 deletions held, -4 store disk full.
-    private int reconcile() {
-        if (!self.store.canWrite()) { return -4; }
-        string? root = self.api.rootId();
-        string? start = self.api.startToken();
-        if (root == null || start == null) { return -1; }
-        Map<string, Vector<DriveFile>> children = {};
-        string token = "";
-        while (true) {
-            DriveListing? page = self.api.list(token);
-            if (page == null) { return -1; }
-            for file in page.files {
-                if (file.parent.isEmpty()) {
-                    self.store.skipped++;
-                    continue;
-                }
-                if (!children.has(file.parent)) { children.put(file.parent, []); }
-                children.get(file.parent).push(file);
-            }
-            token = page.next;
-            if (token.isEmpty()) { break; }
-        }
+    // Apply a completed whole-Drive listing to the store, reconciling deletions through the delete brake when catching up.
+    private int finishListing() {
+        bool reconciling = self.listReconcile;
+        string root = self.listRoot;
+        string start = self.listStart;
+        Map<string, Vector<DriveFile>> children = self.listChildren;
+        self.listChildren = {};
+        self.resetListing();
         self.store.adoptRoot(root);
         Map<string, bool> live = {};
         live.put(root, true);
@@ -175,6 +186,10 @@ class Mirror {
             throw error;
         }
         for orphans in children.values() { self.store.skipped += orphans.length; }
+        if (!reconciling) {
+            if (!self.store.setPosition(start)) { return -4; }
+            return 0;
+        }
 
         // Entries the store still holds that are no longer live in the Drive: apply deletions through the delete brake.
         Uploader? uploader = self.uploader;
@@ -267,11 +282,13 @@ class Mirror {
             self.allowDeletions = false;
             return 0;
         }
+        if (self.listing && self.listReconcile) { return self.buildStep(); }
         string token = self.store.position();
         if (token.isEmpty()) { throw "The store has no change feed position; build it first"; }
         if (self.catchupPages > 0 && self.feedPages >= self.catchupPages) {
             Console.error(f"drive: still behind after {self.feedPages} change pages; listing the whole Drive to catch up");
-            return self.reconcile();
+            self.listReconcile = true;
+            return self.buildStep();
         }
         DriveChanges? page = self.api.changes(token);
         if (page == null) {
