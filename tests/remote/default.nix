@@ -9,7 +9,9 @@ let
     src = (import ../lib/test-source.nix { inherit pkgs inputs; }) {
       root = ../..;
       fileset = pkgs.lib.fileset.unions [
-        ./Main.btrc (pkgs.lib.fileset.fileFilter (file: file.hasExt "btrc") ../../src/remote)
+        ./Main.btrc
+        (pkgs.lib.fileset.fileFilter (file: file.hasExt "btrc") ../../src/auth)
+        (pkgs.lib.fileset.fileFilter (file: file.hasExt "btrc") ../../src/remote)
       ];
     };
     programs.drive-remote-contract = "tests/remote/Main.btrc";

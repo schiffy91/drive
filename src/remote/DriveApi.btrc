@@ -41,7 +41,7 @@ class DriveCredentials {
     public string scope = "";  // what the sign-in was granted, when known
 
     // The OAuth client and refresh token rclone keeps for one of its remotes.
-    class DriveCredentials? fromRclone(string path, string remote) {
+    class DriveCredentials? fromRclone(string path, string remote, bool requireToken = true) {
         DriveCredentials credentials = DriveCredentials();
         bool inside = false;
         for line in Strings.split(FileSystem.readText(path), "\n") {
@@ -58,7 +58,35 @@ class DriveCredentials {
             else if (key == "client_secret") { credentials.clientSecret = value; }
             else if (key == "token") { credentials.refreshToken = JSONValue.parse(value).get("refresh_token").asString(); }
         }
-        return credentials.clientId.isEmpty() || credentials.refreshToken.isEmpty() ? null : credentials;
+        if (credentials.clientId.isEmpty()) { return null; }
+        if (requireToken && credentials.refreshToken.isEmpty()) { return null; }
+        return credentials;
+    }
+
+    // An OAuth client without requiring a refresh token: accepts Google Cloud Console's
+    // downloaded desktop client JSON (`{"installed": {...}}`), `"web"`, or a flat
+    // credentials file holding `client_id` and `client_secret`.
+    class DriveCredentials? fromClientFile(string path) {
+        JSONValue stored = Path.readJSON(path);
+        if (!stored.isObject()) { return null; }
+        JSONValue block = stored.get("installed").isObject() ? stored.get("installed") : stored.get("web").isObject() ? stored.get("web") : stored;
+        if (!block.get("client_id").isString()) { return null; }
+        DriveCredentials credentials = DriveCredentials();
+        credentials.clientId = block.get("client_id").asString().trim();
+        credentials.clientSecret = block.get("client_secret").asString().trim();
+        credentials.refreshToken = block.get("refresh_token").asString().trim();
+        credentials.scope = block.get("scope").asString().trim();
+        return credentials.clientId.isEmpty() ? null : credentials;
+    }
+
+    class DriveCredentials? fromClient(string clientId, string clientSecret) {
+        string id = clientId.trim();
+        string secret = clientSecret.trim();
+        if (id.isEmpty()) { return null; }
+        DriveCredentials credentials = DriveCredentials();
+        credentials.clientId = id;
+        credentials.clientSecret = secret;
+        return credentials;
     }
 
     class DriveCredentials? load(string path) {

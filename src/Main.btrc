@@ -1,5 +1,6 @@
 import Library.System.CLI;
 import Library.System.Terminal.Console;
+import Library.System.Terminal.TerminalPasswordInput;
 import Library.System.FileSystem.IO;
 import Library.System.Platform;
 import Library.System.Process;
@@ -179,16 +180,41 @@ class Drive {
         engine.run();
     }
 
-    // Sign in through a browser and keep the result. The OAuth client comes from an earlier sign-in or from rclone's.
+    // Sign in through a browser and keep the result. The OAuth client comes from --client FILE
+    // (Google Cloud Console desktop JSON), --client-id ID (with --client-secret-file FILE or a hidden
+    // prompt), --rclone FILE, or an existing credentials file.
     class void auth(CLICommandLine options) {
         string home = Environment.get("HOME", "");
         string path = options.option("--credentials", f"{home}/.config/drive/credentials.json");
-        DriveCredentials? client = options.has("--rclone") ? DriveCredentials.fromRclone(options.option("--rclone", ""), options.option("--remote", "gdrive")) : DriveCredentials.load(path);
-        if (client == null) { throw "No OAuth client found: pass --rclone FILE to take rclone's"; }
+        DriveCredentials? client = null;
+        if (options.has("--client")) {
+            client = DriveCredentials.fromClientFile(options.option("--client", ""));
+            if (client == null) { throw "Cannot read an OAuth client from the file passed to --client"; }
+        } else if (options.has("--client-id")) {
+            string clientId = options.option("--client-id", "").trim();
+            string secret = "";
+            if (options.has("--client-secret-file")) {
+                string secretFile = options.option("--client-secret-file", "");
+                secret = secretFile == "-" ? TerminalPasswordInput.prompt("") : FileSystem.readText(secretFile).trim();
+            } else if (options.has("--client-secret")) {
+                secret = options.option("--client-secret", "").trim();
+            } else {
+                secret = TerminalPasswordInput.prompt("OAuth client secret: ").trim();
+            }
+            if (secret.isEmpty()) { throw "No OAuth client secret provided"; }
+            client = DriveCredentials.fromClient(clientId, secret);
+            if (client == null) { throw "--client-id must not be empty"; }
+        } else if (options.has("--rclone")) {
+            client = DriveCredentials.fromRclone(options.option("--rclone", ""), options.option("--remote", "gdrive"), false);
+        } else {
+            client = DriveCredentials.fromClientFile(path);
+        }
+        if (client == null) { throw "No OAuth client found: pass --client FILE, --client-id ID (with --client-secret-file FILE), or --rclone FILE"; }
         Vector<string> scopes = ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/pubsub"];
         for extra in options.values("--scope") { scopes.push(extra); }
         Transport transport = Transport(Drive.scratch(options));
-        DriveCredentials granted = Login.run(client, scopes, transport, options.option("--port", "53683").toInt(), options.option("--wait", "300").toInt());
+        string tokenUrl = options.has("--api") ? options.option("--api", "") + "/token" : "https://oauth2.googleapis.com/token";
+        DriveCredentials granted = Login.run(client, scopes, transport, options.option("--port", "53683").toInt(), options.option("--wait", "300").toInt(), tokenUrl);
         FileSystem.mkdirp(PathTools.dirname(path));
         Login.save(granted, path);
         Console.log(f"Signed in; kept in {path} (granted: {granted.scope})");
@@ -515,7 +541,7 @@ class Drive {
         else if (command == "evict") { Drive.ask(options, "evict"); }
         else if (command == "verify") { Drive.verify(options); }
         else if (command == "adopt") { Drive.adopt(options); }
-        else { Console.log("usage: drive door|engine|remote ... [--credentials FILE | --rclone FILE [--remote NAME]] [--api URL]"); }
+        else { Console.log("usage: drive auth|door|engine|remote ... [--credentials FILE | --client FILE | --client-id ID [--client-secret-file FILE] | --rclone FILE [--remote NAME]] [--api URL]"); }
         return 0;
     }
 }

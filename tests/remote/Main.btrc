@@ -1,9 +1,12 @@
 import Library.System.CLI;
 import Library.Crypto.Hash;
+import Library.Net.HTTP;
+import Library.Net.Sockets;
 import Library.System.FileSystem;
 import Library.System.FileSystem.IO;
 
 import testkit.Check;
+import ../../src/auth/Login.btrc;
 import ../../src/remote/DriveApi.btrc;
 import ../../src/remote/DriveFile.btrc;
 import ../../src/remote/Timestamp.btrc;
@@ -269,12 +272,82 @@ class RemoteContract {
         Check.equal(FileSystem.readText(self.scratch + "/whole-1") + "|" + FileSystem.readText(self.scratch + "/whole-2"), "first of two|second", "each file lands under its own name");
     }
 
+    private void auth() {
+        string consoleFile = self.write("google-desktop.json", "{\"installed\":{\"client_id\":\"12345-desktop.apps.googleusercontent.com\",\"client_secret\":\"desktop-secret-value\"}}");
+        DriveCredentials? fromConsole = DriveCredentials.fromClientFile(consoleFile);
+        Check.that(fromConsole != null && fromConsole.clientId == "12345-desktop.apps.googleusercontent.com" && fromConsole.clientSecret == "desktop-secret-value", "Google Cloud Console desktop JSON provides an OAuth client");
+        Check.that(DriveCredentials.load(consoleFile) == null, "a client-only file is not accepted as a signed-in credential");
+
+        string flatFile = self.write("client-only.json", "{\"client_id\":\"flat-id\",\"client_secret\":\"flat-secret\"}");
+        DriveCredentials? fromFlat = DriveCredentials.fromClientFile(flatFile);
+        Check.that(fromFlat != null && fromFlat.clientId == "flat-id" && fromFlat.clientSecret == "flat-secret", "a flat client-only credentials file provides an OAuth client");
+        Check.that(DriveCredentials.fromClientFile(self.write("broken.json", "{bad")) == null, "broken JSON is refused as an OAuth client");
+
+        DriveCredentials? direct = DriveCredentials.fromClient(" direct-id ", " direct-secret \n");
+        Check.that(direct != null && direct.clientId == "direct-id" && direct.clientSecret == "direct-secret", "direct client options trim whitespace");
+        Check.that(DriveCredentials.fromClient("   ", "secret") == null, "an empty client id is refused");
+
+        string rcloneFile = self.write("rclone.conf", "[gdrive]\nclient_id = rclone-id\nclient_secret = rclone-secret\ntoken = {\"refresh_token\":\"refresh-ok\"}\n[clientonly]\nclient_id = only-id\nclient_secret = only-secret\n");
+        DriveCredentials? rcloneFull = DriveCredentials.fromRclone(rcloneFile, "gdrive");
+        Check.that(rcloneFull != null && rcloneFull.clientId == "rclone-id" && rcloneFull.clientSecret == "rclone-secret" && rcloneFull.refreshToken == "refresh-ok", "--rclone with a token still loads");
+        Check.that(DriveCredentials.fromRclone(rcloneFile, "clientonly") == null, "Drive.api still refuses an rclone remote without a refresh token");
+        DriveCredentials? rcloneClient = DriveCredentials.fromRclone(rcloneFile, "clientonly", false);
+        Check.that(rcloneClient != null && rcloneClient.clientId == "only-id" && rcloneClient.clientSecret == "only-secret", "drive auth --rclone accepts a client-only rclone remote");
+
+        // Full PKCE sign-in against FakeDrive using the Google desktop client JSON (no rclone).
+        if (fromConsole == null) { throw "FAIL: expected desktop OAuth client from Google JSON"; }
+        DriveCredentials client = fromConsole;
+        int callbackPort = 18484;
+        string redirect = f"http://127.0.0.1:{callbackPort}/";
+        string verifier = Login.random(48);
+        string state = Login.random(18);
+        string challenge = Login.urlSafe(Login.fromHex(SHA256.digest(verifier)));
+        Vector<string> scopes = ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/pubsub"];
+        string authUrl = Login.authorizationUrl(client, scopes, redirect, state, challenge);
+        Check.that(authUrl.contains("client_id=12345-desktop.apps.googleusercontent.com") && authUrl.contains(f"state={state}") && authUrl.contains(f"code_challenge={challenge}"), "authorization URL carries client, state and PKCE challenge");
+
+        HTTPServer callback = HTTPServer(callbackPort);
+        callback.timeoutSecs = 2;
+        Check.that(callback.start(), "loopback OAuth callback listener starts");
+        // Queue a wrong-state request followed by the matching browser redirect before listen() drains both.
+        TCPStream wrong = TCPStream.connectHost("127.0.0.1", callbackPort, 2000);
+        Check.that(wrong.isOpen() && wrong.writeBytes(Bytes.fromString("GET /?state=wrong&code=bad HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), 2000), "wrong-state callback queued");
+        TCPStream right = TCPStream.connectHost("127.0.0.1", callbackPort, 2000);
+        Check.that(right.isOpen() && right.writeBytes(Bytes.fromString(f"GET /?state={state}&code=auth-code-ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), 2000), "valid callback queued");
+        string code = "";
+        try {
+            code = Login.listen(callback, state, 10);
+        } finally {
+            callback.stop();
+        }
+        Check.equal(code, "auth-code-ok", "listener ignores wrong state and returns the authorization code");
+
+        DriveCredentials granted = Login.exchange(client, code, redirect, verifier, self.transport, self.base + "/token");
+        Check.equal(granted.clientId, client.clientId, "exchanged credentials keep the client id");
+        Check.equal(granted.clientSecret, client.clientSecret, "exchanged credentials keep the client secret");
+        Check.equal(granted.refreshToken, "refresh-ok", "exchanged credentials receive the refresh token");
+        Check.that(granted.scope.contains("drive"), "exchanged credentials record granted scope");
+
+        string savedPath = self.scratch + "/signed-in.json";
+        Login.save(granted, savedPath);
+        Check.that(FileSystem.stat(savedPath).permissions() == 0o600, "saved credentials are readable by owner only");
+        DriveCredentials? reloaded = DriveCredentials.load(savedPath);
+        Check.that(reloaded != null && reloaded.refreshToken == "refresh-ok", "saved credentials reload cleanly");
+        if (reloaded == null) { throw "FAIL: saved credentials failed to reload"; }
+        DriveApi signedIn = DriveApi(self.transport, reloaded);
+        signedIn.apiBase = self.base;
+        signedIn.tokenUrl = self.base + "/token";
+        string? root = signedIn.rootId();
+        Check.that(root != null && root == "root", "signed-in credentials access the Drive API");
+    }
+
     private void secrets() {  // last: judges every request made above
         Vector<string> arguments = Strings.split(FileSystem.readText(self.recorded), "\n");
         int requests = 0;
         for argument in arguments {
             if (argument == "--config") { requests++; }
             Check.that(!argument.contains("Bearer") && !argument.toLower().contains("authorization") && !argument.contains("access-"), f"no command line carries the sign-in: {argument}");
+            Check.that(!argument.contains("desktop-secret-value") && !argument.contains("refresh-ok"), f"no command line carries OAuth secrets: {argument}");
             Check.that(!argument.contains("://"), f"no command line carries an address, which may hold an upload session: {argument}");
         }
         Check.that(requests > 40, f"the requests above were recorded ({requests})");
@@ -289,6 +362,7 @@ class RemoteContract {
         self.faults();
         self.resumed();
         self.several();
+        self.auth();
         self.secrets();
     }
 }

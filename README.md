@@ -33,9 +33,20 @@ services.drive = {
 };
 ```
 
-Then, once, as that user: `drive auth`. The first sign-in on a machine takes its OAuth client from an
-rclone configuration whose Drive remote has a client of its own: `drive auth --rclone FILE` (the remote
-`gdrive`, or `--remote NAME`). The Drive appears at `~/Drive`.
+Then, once, as that user, sign in with `drive auth`. Google requires an OAuth client ID from your own
+Google Cloud project:
+
+1. In Google Cloud Console, create (or pick) a project and enable the **Google Drive API** (and
+   **Cloud Pub/Sub API** + **Google Workspace Events API** if you plan to use `drive push`).
+2. Under **APIs & Services -> Credentials**, create an **OAuth client ID** of type **Desktop app** and
+   download its JSON file.
+3. Run `drive auth --client client_secret.json` (or `drive auth --client-id ID --client-secret-file FILE`,
+   or omit `--client-secret-file` to enter the secret at a hidden prompt so it never appears on a command
+   line). Machines that already have an rclone configuration can still pass
+   `drive auth --rclone FILE` (the remote `gdrive`, or `--remote NAME`).
+
+After the browser consent completes, the token is stored with mode `0600` in `~/.config/drive/credentials.json`
+and later runs of `drive auth` reuse that client. The Drive appears at `~/Drive`.
 
 `services.drive.statePaths` (read-only) lists what has to outlive a reinstall or an erased root: the store
 under `/var/lib/drive` and the sign-in in `~/.config/drive`. The module persists nothing by itself; a host

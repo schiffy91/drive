@@ -3,6 +3,7 @@ manifest-version = 1
 [package]
 name = "nixos_drive"
 exports = [
+	"auth.Login",
 	"engine.Mirror",
 	"engine.Planner",
 	"remote.DriveApi",

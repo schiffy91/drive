@@ -147,6 +147,17 @@ class FakeDrive {
     }
 
     private HTTPResponse token(HTTPRequest request) {
+        if (request.body.contains("grant_type=authorization_code")) {
+            bool ok = !self.refresh.isEmpty() && request.body.contains("client_id=") && !request.body.contains("client_id=&")
+                && request.body.contains("code=") && !request.body.contains("code=&") && !request.body.contains("code=bad")
+                && request.body.contains("code_verifier=");
+            if (!ok) { return HTTPResponse(400, "application/json", "{\"error\":\"invalid_grant\",\"error_description\":\"bad authorization code\"}"); }
+            string token = f"access-{self.nextToken}";
+            self.nextToken++;
+            self.tokens.push(token);
+            self.log.push("POST /token authorization_code");
+            return HTTPResponse.json(f"{{\"access_token\":\"{token}\",\"expires_in\":3600,\"token_type\":\"Bearer\",\"refresh_token\":\"{self.refresh}\",\"scope\":\"https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/pubsub\"}}");
+        }
         if (self.refresh.isEmpty() || !request.body.contains(f"refresh_token={self.refresh}")) { return HTTPResponse(400, "application/json", "{\"error\":\"invalid_grant\"}"); }
         string token = f"access-{self.nextToken}";
         self.nextToken++;
