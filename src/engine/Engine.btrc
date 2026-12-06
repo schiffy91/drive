@@ -823,9 +823,7 @@ class Engine {
                 self.due = 0LL;
                 self.trashDue = 0LL;
             }
-            // The feed is not read while a file is on its way: the Drive may tell of that very file before its
-            // sending has been written down here, and it would be taken for a stranger of the same name.
-            if (MonotonicClock.milliseconds() >= self.due && !self.uploader.sending()) {
+            if (MonotonicClock.milliseconds() >= self.due) {
                 self.current();
                 if (self.store.volumesMovedFrom.length > 0) { self.syncPlacements(door); }
                 // A Drive that cannot be reached is asked again soon: the engine starts with the machine, before its

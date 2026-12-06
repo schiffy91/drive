@@ -1,3 +1,4 @@
+import Library.Crypto.Hash;
 import Library.System.Terminal.Console;
 import Library.System.FileSystem;
 import Library.System.FileSystem.IO;
@@ -22,6 +23,36 @@ class UploadRefusal {  // a path the Drive refused outright: waits out a growing
     }
 }
 
+class UploadFlight {  // one file currently on its way up via a background curl
+    public DriveSending sending;
+    public string path;
+    public string before;  // file shape when sending began: a write since then is a change still to send
+    public bool isNew;  // a new file, as against new content for one the Drive has
+    public string id;  // the Drive's id of the file on its way; empty for a new one
+    public string parent;  // parent Drive id for a new file
+    public string name;  // Drive name for a new file
+    public long long size;
+    public long long modified;
+    public string baseRevision;  // revision the store held when an update upload began
+    public string sha256;  // content digest when known at start (or computed lazily)
+    public string claimedId = "";  // new-file id already recognised on the change feed for this flight
+    public bool adopted = false;  // revision already recorded when a concurrent remote move arrived
+
+    public UploadFlight(DriveSending sending, string path, string before, bool isNew, string id, string parent, string name, long long size, long long modified, string baseRevision, string sha256) {
+        self.sending = sending;
+        self.path = path;
+        self.before = before;
+        self.isNew = isNew;
+        self.id = id;
+        self.parent = parent;
+        self.name = name;
+        self.size = size;
+        self.modified = modified;
+        self.baseRevision = baseRevision;
+        self.sha256 = sha256;
+    }
+}
+
 // Sends what changed here to the Drive. The door writes each change to the journal before it happens; this reads
 // the journal, waits until a file has been quiet for a moment, and does what the planner says.
 class Uploader {
@@ -34,11 +65,9 @@ class Uploader {
     private Vector<string> later = [];  // looked at this round and not finished
     private Vector<string> removals = [];  // Drive ids deleted here
     private bool allowed = false;  // a person said the waiting deletions may go
-    private DriveSending? flight = null;  // the one file on its way: it is sent by a curl beside the engine, which goes on answering
-    private string flightPath = "";
-    private string flightBefore = "";  // the file's shape when the sending began: a write since then is a change still to send
-    private bool flightNew = false;  // a new file, as against new content for one the Drive has
-    private string flightId = "";  // the Drive's id of the file on its way; none for a new one
+    private Vector<UploadFlight> flights = [];  // files currently on their way via background curls
+    private Map<string, bool> feedTrashed = {};  // Drive ids reported deleted on the feed while uploads were in flight
+    public int maxUploads = 4;  // how many files may be on their way at once; >= 1
     public string machine = "this-machine";
     public Vector<string> ignored = [];  // names kept here and never sent: "*.part", ".~lock.*", an exact name
     public int quietSeconds = 5;
@@ -116,7 +145,13 @@ class Uploader {
         self.remember();
     }
 
-    public int waiting() { return self.paths.length + self.later.length + self.removals.length; }
+    public int waiting() {
+        int total = self.paths.length + self.later.length + self.removals.length;
+        for flight in self.flights {
+            if (!self.listed.has(flight.path) && !self.later.contains(flight.path)) { total++; }
+        }
+        return total;
+    }
 
     public Map<string, bool> pendingRemovals() {  // ids deleted here that still wait in trash/
         Map<string, bool> held = {};
@@ -250,6 +285,10 @@ class Uploader {
             string to = self.store.renamedTo.get(index);
             self.paths = self.renamed(self.paths, from, to);
             self.later = self.renamed(self.later, from, to);
+            for flight in self.flights {
+                if (flight.path == from) { flight.path = to; }
+                else if (flight.path.startsWith(from + "/")) { flight.path = to + flight.path.substring(from.length, flight.path.length - from.length); }
+            }
             self.renameRefused(from, to);
         }
         self.store.renamedFrom.clear();
@@ -379,6 +418,13 @@ class Uploader {
 
     // The same for a change that arrives from the Drive while the file here has changes waiting.
     public void collide(string id, DriveFile remote) {
+        Vector<UploadFlight> kept = [];
+        for flight in self.flights {
+            if (!flight.isNew && flight.id == id) { self.api.abandon(flight.sending); }
+            else { kept.push(flight); }
+        }
+        self.flights = kept;
+        if (self.flights.length == 0) { self.feedTrashed.clear(); }
         string path = self.store.filePath(id);
         if (path.isEmpty()) { return; }
         self.conflict(self.store.logical(path), remote);
@@ -416,32 +462,102 @@ class Uploader {
         return null;
     }
 
-    public bool sending() { return self.flight != null; }
+    public bool sending() { return self.flights.length > 0; }
 
-    // The file on its way, when its curl has ended: what the Drive made of it is written down here, as it
-    // was when one call sent a whole file. A failure leaves the path waiting, and its session to go on from.
-    private void land() {
-        DriveSending? going = self.flight;
-        if (going == null || self.api.sending(going)) { return; }
-        self.flight = null;
-        string path = self.flightPath;
-        DriveFile? sent = self.api.sent(going);
+    private bool sendingPath(string path) {
+        for flight in self.flights {
+            if (flight.path == path) { return true; }
+        }
+        return false;
+    }
+
+    public bool sendingId(string id) {
+        if (id.isEmpty()) { return false; }
+        for flight in self.flights {
+            if (!flight.isNew && flight.id == id) { return true; }
+        }
+        return false;
+    }
+
+    public void noteRemoteDelete(string id) {
+        if (self.flights.length > 0 && !id.isEmpty()) { self.feedTrashed.put(id, true); }
+    }
+
+    private string digest(StoreFile file) {
+        SHA256 hash = SHA256();
+        long long size = file.size();
+        for (long long at = 0LL; at < size; at += 1048576LL) { hash.appendBytes(file.read(at, 1048576)); }
+        return hash.finish();
+    }
+
+    private bool sameContent(UploadFlight flight, StoreFile? held, DriveFile file) {
+        if (file.size != flight.size || file.modified != flight.modified) { return false; }
+        if (file.sha256.isEmpty()) { return true; }
+        if (flight.sha256.isEmpty() && held != null && held.shape() == flight.before) { flight.sha256 = self.digest(held); }
+        return flight.sha256.isEmpty() || flight.sha256 == file.sha256;
+    }
+
+    // True when a change from the Drive describes a file currently on its way up from this machine,
+    // before its curl response has landed and been written down here.
+    public bool ownUpload(DriveFile file) {
+        if (file.isFolder() || file.trashed) { return false; }
+        for flight in self.flights {
+            if (!flight.isNew) {
+                if (flight.id != file.id) { continue; }
+                StoreFile? held = self.store.file(flight.id);
+                if (held == null || held.attribute("state") != "local" || held.attribute("revision") != flight.baseRevision) { continue; }
+                if (!self.sameContent(flight, held, file)) { continue; }
+                if (file.parent == held.attribute("parent") && file.name == held.attribute("name")) { return true; }
+                // Our upload landed and another machine also renamed or moved it: note our revision so Mirror applies the move without a false conflict.
+                held.setAttribute("revision", file.revision);
+                held.setAttribute("version", f"{file.version}");
+                held.setAttribute("sha256", file.sha256);
+                held.setAttribute("synced", flight.before);
+                flight.adopted = true;
+                return false;
+            } else if (flight.parent == file.parent && flight.name == file.name) {
+                string full = self.store.real(flight.path);
+                StoreFile? held = FileSystem.isSymlink(full) || !FileSystem.exists(full) ? null : StoreFile.open(full);
+                if (!self.sameContent(flight, held, file)) { continue; }
+                if (flight.claimedId.isEmpty() || flight.claimedId == file.id) {
+                    flight.claimedId = file.id;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // One file on its way, when its curl has ended: what the Drive made of it is written down here.
+    // A failure leaves the path waiting, and its session to go on from.
+    private void landOne(UploadFlight flight) {
+        string path = flight.path;
+        DriveFile? sent = self.api.sent(flight.sending);
         if (sent == null) {
-            if (self.flightNew) { self.doubted.put(path, true); }
-            self.fails(f"uploading {path}", path, self.flightBefore);
+            if (flight.isNew) { self.doubted.put(path, true); }
+            self.fails(f"uploading {path}", path, flight.before);
             return;
         }
         self.refused.remove(path);
         string full = self.store.real(path);
         StoreFile? opened = FileSystem.isSymlink(full) || !FileSystem.exists(full) ? null : StoreFile.open(full);
-        if (!self.flightNew) {
+        if (!flight.isNew) {
+            if (flight.adopted) {
+                self.uploaded++;
+                return;
+            }
             StoreFile? known = self.store.file(sent.id);  // by its id: renamed or deleted here meanwhile, it is the same file under its new name or in the trash
             if (known == null) { return; }
-            StoreFile held = known;  // the revision is written down all the same, or what was sent would later look like a change made on the Drive
+            StoreFile held = known;
+            if (held.attribute("state") != "local" || held.attribute("revision") != flight.baseRevision) {
+                // Replaced on the Drive by another machine while this upload was on its way: leave the newer entry alone.
+                self.uploaded++;
+                return;
+            }
             held.setAttribute("revision", sent.revision);
             held.setAttribute("version", f"{sent.version}");
             held.setAttribute("sha256", sent.sha256);
-            held.setAttribute("synced", self.flightBefore);
+            held.setAttribute("synced", flight.before);
             self.uploaded++;
             return;
         }
@@ -452,31 +568,69 @@ class Uploader {
             return;
         }
         StoreFile held = opened;
+        if (self.feedTrashed.has(sent.id)) {  // another machine trashed this file on the Drive before our response landed
+            if (held.shape() == flight.before) {
+                self.store.adopt(full, sent, PathTools.basename(path));
+                self.store.discard(sent.id);
+                self.uploaded++;
+            }
+            return;
+        }
+        if (self.store.knows(sent.id)) {
+            StoreFile? existing = self.store.file(sent.id);
+            if (existing != null && existing.attribute("state") == "cloud" && existing.attribute("revision") == sent.revision && existing.attribute("parent") == sent.parent && existing.attribute("name") == sent.name) {
+                existing.close();
+                self.store.absorb(sent.id);
+            } else {
+                // Another machine already changed or moved this entry on the Drive before our response landed.
+                if (held.shape() == flight.before) {
+                    held.close();
+                    StorePaths.remove(full);
+                    self.store.settle(PathTools.dirname(full));
+                    self.uploaded++;
+                }
+                return;
+            }
+        }
         self.store.adopt(full, sent, PathTools.basename(path));
-        held.setAttribute("synced", self.flightBefore);  // a write during the upload shows as a change next time
+        held.setAttribute("synced", flight.before);  // a write during the upload shows as a change next time
         self.uploaded++;
     }
 
-    // Begins sending a file, if none is on its way. False either way: the entry is looked at again.
+    private void land() {
+        if (self.flights.length == 0) { return; }
+        Vector<UploadFlight> still = [];
+        Vector<UploadFlight> done = [];
+        for flight in self.flights {
+            if (self.api.sending(flight.sending)) { still.push(flight); }
+            else { done.push(flight); }
+        }
+        self.flights = still;
+        for flight in done { self.landOne(flight); }
+        if (self.flights.length == 0) { self.feedTrashed.clear(); }
+    }
+
+    // Begins sending a file, up to `maxUploads` at once. False either way: the entry is looked at again.
     private bool begin(string path, string id, string parent, string name, string content, StoreFile held) {
-        if (self.flight != null) { return false; }  // one at a time
+        int limit = self.maxUploads > 0 ? self.maxUploads : 1;
+        if (self.flights.length >= limit) { return false; }
         string before = held.shape();
-        DriveSending? going = self.api.send(id, parent, name, content, held.modified());
+        long long size = held.size();
+        long long modified = held.modified();
+        string baseRevision = id.isEmpty() ? "" : held.attribute("revision");
+        string sha256 = size <= 1048576LL ? self.digest(held) : "";
+        DriveSending? going = self.api.send(id, parent, name, content, modified);
         if (going == null) {
             if (id.isEmpty()) { self.doubted.put(path, true); }
             return self.fails(f"uploading {path}", path, before);
         }
-        self.flight = going;
-        self.flightPath = path;
-        self.flightBefore = before;
-        self.flightNew = id.isEmpty();
-        self.flightId = id;
+        self.flights.push(UploadFlight(going, path, before, id.isEmpty(), id, parent, name, size, modified, baseRevision, sha256));
         return false;
     }
 
     // Bring the Drive in line with one entry. True when there is nothing more to do for it.
     private bool sync(string path) {
-        if (self.flight != null && self.flightPath == path) { return false; }  // on its way
+        if (self.sendingPath(path)) { return false; }  // on its way
         if (self.local(path)) {
             self.refused.remove(path);
             return true;
@@ -512,7 +666,7 @@ class Uploader {
         string local = PathTools.basename(path);
         string name = local.replace("∕", "/");
         string id = held.attribute("id");
-        if (self.flight != null && !id.isEmpty() && id == self.flightId) { return false; }  // renamed while its content is on its way
+        if (self.sendingId(id)) { return false; }  // renamed while its content is on its way
         if (id.isEmpty() && folder) {
             DriveFile? made = self.arrived(path, parent, name, held, true);
             if (made == null) { made = self.api.createFolder(parent, name); }
@@ -588,7 +742,7 @@ class Uploader {
 
     // Trash on the Drive what was deleted here. True when there is nothing more to do for it.
     private bool remove(string id) {
-        if (self.flight != null && id == self.flightId) { return false; }  // its own content is on its way: what the Drive makes of that is not a change made there
+        if (self.sendingId(id)) { return false; }  // its own content is on its way: what the Drive makes of that is not a change made there
         string kept = self.store.trashed(id);
         StoreFile? held = StoreFile.open(kept);
         DriveFile? remote = self.api.file(id);

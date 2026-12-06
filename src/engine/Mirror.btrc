@@ -108,7 +108,9 @@ class Mirror {
     // False when the entry is new and its folder is not here yet.
     private bool apply(DriveChange change) {
         DriveFile? file = change.file;
+        Uploader? uploader = self.uploader;
         if (self.deletes(change)) {
+            if (uploader != null && uploader.sending()) { uploader.noteRemoteDelete(change.id); }
             if (self.store.knows(change.id)) { self.store.discard(change.id); }
             return true;
         }
@@ -116,6 +118,7 @@ class Mirror {
             Console.error(f"drive: the Drive reported a change to {change.id} that cannot be read; what is here stays as it is");
             return true;
         }
+        if (uploader != null && uploader.ownUpload(file)) { return true; }
         if (self.store.knows(file.id)) {
             self.renew(file);
             return true;
@@ -156,6 +159,11 @@ class Mirror {
                 if (!children.has(folder)) { continue; }
                 for file in children.get(folder) {
                     live.put(file.id, true);
+                    Uploader? uploader = self.uploader;
+                    if (uploader != null && uploader.ownUpload(file)) {
+                        if (file.isFolder()) { waiting.push(file.id); }
+                        continue;
+                    }
                     if (self.store.knows(file.id)) { self.renew(file); }
                     else { self.store.add(file); }
                     if (file.isFolder()) { waiting.push(file.id); }

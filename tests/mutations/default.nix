@@ -54,9 +54,16 @@ let
     {
       rule = "a file deleted here while its own new content is on its way stays deleted";
       scenario = ../writes;
-      mutation = cut "engine/Uploader.btrc" "if (self.flight != null && id == self.flightId) { return false; }" "";
+      mutation = cut "engine/Uploader.btrc" "if (self.sendingId(id)) { return false; }  // its own content is on its way" "//";
       at = "A file deleted or renamed here while its new content is on its way is not taken for one the Drive changed";
       sees = "timed out waiting for drive status --runtime /run/drive-test | grep -q ' 0 changes to send' && ! test -e /mnt/drive/leaving.txt";
+    }
+    {
+      rule = "a change feed entry that is an in-flight upload is recognised as that";
+      scenario = ../writes;
+      mutation = cut "engine/Mirror.btrc" "if (uploader != null && uploader.ownUpload(file)) { return true; }" "";
+      at = "The change feed is read while a file is on its way, and its own upload is recognised";
+      sees = "FAIL: an in-flight new upload seen on the feed is not duplicated";
     }
     {
       rule = "deletions held here are written down for the engine that starts next";

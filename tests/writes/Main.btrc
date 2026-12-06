@@ -31,6 +31,7 @@ class WritesScenario {
         self.drive.put("root", "gone.txt", "text");
         self.drive.put("root", "during.bin", "cloud.bin");
         self.drive.put("root", "after.bin", "cloud.bin");
+        self.drive.put("root", "own-edit.txt", "text");
         for folder in ["Bulk", "Back", "Theirs", "Unbraked", "Whole"] {
             string id = self.drive.folder("root", folder);
             for (int number = 1; number <= 5; number++) { self.drive.put(id, f"b{number}.txt", "text"); }
@@ -270,9 +271,47 @@ class WritesScenario {
         Check.that(self.drive.onDrive("moved.txt", self.drive.sha(self.mount + "/moved.txt")) && self.drive.remote("moving.txt").isEmpty(), "and one file on the Drive, under its new name and with its new content");
     }
 
+    private void feedWhileSending() {
+        print("The change feed is read while a file is on its way, and its own upload is recognised");
+        self.machine.succeed(f"cat {self.mount}/own-edit.txt > /dev/null");
+        self.drive.control("slow?milliseconds=8000");
+        self.machine.succeed(f"echo brandnew > {self.mount}/own-flight.txt && echo updated > {self.mount}/own-edit.txt");
+        string ownEditSha = self.drive.sha(self.mount + "/own-edit.txt");
+        self.machine.waitUntil(f"{self.sending()} && curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py own-flight.txt | grep -q ' False$' && curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py own-edit.txt | grep -q ' {ownEditSha} False$'", 60);
+        // Another machine adds a file while our uploads are still waiting for their answers.
+        self.drive.put("root", "during-upload.txt", "text");
+        self.machine.waitUntil(f"test -e {self.mount}/during-upload.txt", 6);
+        Check.that(self.machine.succeed(f"{self.sending()} && echo still || echo done").trim() == "still", "the remote change arrived while the upload was still on its way");
+        Check.equal(self.machine.succeed(f"ls {self.mount} | grep -c '^own-flight' || true").trim(), "1", "an in-flight new upload seen on the feed is not duplicated");
+        Check.equal(self.machine.succeed(f"ls {self.mount} | grep -c '^own-edit' || true").trim(), "1", "an in-flight edited upload seen on the feed is not turned into a conflict");
+        // Both in-flight uploads were already on the feed before their answers landed, and neither made a stranger or conflict copy.
+        self.drive.control("slow?milliseconds=0");
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'", 60);
+        Check.equal(self.machine.succeed(f"ls {self.mount} | grep -c '^own-flight' || true").trim(), "1", "an in-flight new upload still has no duplicate after landing");
+        Check.equal(self.machine.succeed(f"ls {self.mount} | grep -c '^own-edit' || true").trim(), "1", "an in-flight edited upload still has no conflict after landing");
+        Check.equal(self.machine.succeed(f"cat {self.mount}/during-upload.txt"), "from the Drive\n", "the remote file arrived whole");
+        Check.that(self.drive.onDrive("own-flight.txt", self.drive.sha(self.mount + "/own-flight.txt")) && self.drive.onDrive("own-edit.txt", self.drive.sha(self.mount + "/own-edit.txt")), "both uploaded files are whole on the Drive");
+    }
+
+    private void parallelUploads() {
+        print("Several files are sent at once, up to the configured limit");
+        self.restart(self.engine + " --uploads 3");
+        string enginePid = self.machine.succeed("systemctl show -p MainPID --value drive-engine.service").trim();
+        self.drive.control("slow?milliseconds=4000");
+        self.machine.succeed(f"mkdir {self.mount}/Parallel && for n in 1 2 3 4 5 6; do echo parallel-$n > {self.mount}/Parallel/p$n.txt; done");
+        self.machine.waitUntil(f"[ \"$(pgrep -c -P {enginePid} -f upload-file || echo 0)\" -eq 3 ]", 60);
+        int peak = self.machine.succeed(f"peak=0; for i in $(seq 1 15); do n=$(pgrep -c -P {enginePid} -f upload-file || echo 0); [ \"$n\" -gt \"$peak\" ] && peak=$n; sleep 0.1; done; echo $peak").trim().toInt();
+        Check.equal(f"{peak}", "3", "uploads run in parallel and respect --uploads 3");
+        self.drive.control("slow?milliseconds=0");
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'", 60);
+        for (int n = 1; n <= 6; n++) {
+            Check.that(self.drive.onDrive(f"p{n}.txt", self.drive.sha(f"{self.mount}/Parallel/p{n}.txt")), f"parallel file p{n}.txt arrived on Drive");
+        }
+    }
 
     public void check() {
         self.prepare();
+        self.feedWhileSending();
         self.goUp();
         self.deletes();
         self.conflicts();
@@ -280,6 +319,7 @@ class WritesScenario {
         self.whileStopped();
         self.whileSending();
         self.goneWhileSending();
+        self.parallelUploads();
     }
 }
 

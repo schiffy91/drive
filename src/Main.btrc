@@ -173,6 +173,8 @@ class Drive {
         engine.uploader.machine = options.option("--machine", Drive.machine());
         for pattern in options.values("--ignore") { engine.uploader.ignored.push(pattern); }
         engine.uploader.quietSeconds = options.option("--quiet", "5").toInt();
+        engine.uploader.maxUploads = options.option("--uploads", "4").toInt();
+        if (engine.uploader.maxUploads < 1) { throw "--uploads must be at least 1"; }
         engine.uploader.deleteLimit = options.option("--delete-limit", "50").toInt();
         engine.uploader.deleteWindowSeconds = options.option("--delete-window", "600").toInt();
         engine.uploader.fullSeconds = options.option("--full-wait", "300").toInt();

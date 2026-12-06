@@ -2,9 +2,22 @@ import Library.System.CLI;
 import Library.System.Terminal.Console;
 import Library.Crypto.Hash;
 import Library.Net.HTTP;
+import Library.Net.Sockets;
 
 import ../remote/DriveFile.btrc;
 import ../remote/Timestamp.btrc;
+
+class FakePending {  // a delayed HTTP response held without blocking other requests
+    public int connection;
+    public HTTPResponse response;
+    public long long deliverAt;
+
+    public FakePending(int connection, HTTPResponse response, long long deliverAt) {
+        self.connection = connection;
+        self.response = response;
+        self.deliverAt = deliverAt;
+    }
+}
 
 class FakeEntry {
     public DriveFile file = DriveFile();
@@ -41,8 +54,10 @@ class FakeDrive {
     private int lostStatus = 400;
     private string stallOn = "";  // "upload" or "download": the next one waits before it is answered, so a test can stop the client in the middle
     private int stallSeconds = 0;
-    private int slowMilliseconds = 0;  // every upload takes this long, as on a slow line
-    private bool slowUpdates = false;  // with `on=update` it is every rename and move that takes that long
+    private int slowMilliseconds = 0;  // delayed requests wait this long without blocking other requests
+    private string slowOn = "upload";  // "upload", "update", "download", or "list"
+    private int delayMs = 0;  // delay to hold the current response before sending
+    private Vector<FakePending> pending = [];
     private int cutBytes = -1;  // the next sending is cut off after this many bytes, as when the line drops
     private bool cutThenFails = false;
     private int failures = 0;
@@ -199,6 +214,7 @@ class FakeDrive {
         JSONValue body = JSONValue.makeObject();
         body.set("files", files);
         if (index < self.order.length) { body.set("nextPageToken", JSONValue.makeString(f"{index}")); }
+        if (self.slowOn == "list" && self.slowMilliseconds > 0) { self.delayMs = self.slowMilliseconds; }
         return HTTPResponse.json(body.stringify());
     }
 
@@ -239,7 +255,9 @@ class FakeDrive {
         if (refused != null) { return refused; }
         if (self.stallOn == "download") {
             self.stallOn = "";
-            Timer.sleepMillis(self.stallSeconds * 1000);
+            self.delayMs = self.stallSeconds * 1000;
+        } else if (self.slowOn == "download" && self.slowMilliseconds > 0) {
+            self.delayMs = self.slowMilliseconds;
         }
         long long size = (long long)entry.content.length;
         long long first = 0LL;
@@ -277,7 +295,7 @@ class FakeDrive {
         }
         self.apply(found, JSONValue.parse(request.body));
         self.changed(found);
-        if (self.slowUpdates && self.slowMilliseconds > 0) { Timer.sleepMillis(self.slowMilliseconds); }
+        if (self.slowOn == "update" && self.slowMilliseconds > 0) { self.delayMs = self.slowMilliseconds; }
         return HTTPResponse.json(self.describe(found).stringify());
     }
 
@@ -366,9 +384,10 @@ class FakeDrive {
         upload.received = Bytes();
         if (self.stallOn == "upload") {
             self.stallOn = "";
-            Timer.sleepMillis(self.stallSeconds * 1000);
+            self.delayMs = self.stallSeconds * 1000;
+        } else if (self.slowOn == "upload" && self.slowMilliseconds > 0) {
+            self.delayMs = self.slowMilliseconds;
         }
-        if (self.slowMilliseconds > 0 && !self.slowUpdates) { Timer.sleepMillis(self.slowMilliseconds); }
         if (self.lost > 0) {
             self.lost--;
             return self.refuse(self.lostStatus, self.lostStatus >= 500 ? "backendError" : "badRequest", "The fake did the upload and lost its answer");
@@ -419,7 +438,7 @@ class FakeDrive {
             self.stallSeconds = query.getOrDefault("seconds", "5").toInt();
         } else if (action == "slow") {
             self.slowMilliseconds = query.getOrDefault("milliseconds", "0").toInt();
-            self.slowUpdates = query.getOrDefault("on", "upload") == "update";
+            self.slowOn = query.getOrDefault("on", "upload");
         } else if (action == "cut") {
             self.cutBytes = query.getOrDefault("bytes", "0").toInt();
             self.cutThenFails = query.getOrDefault("then", "") == "fail";  // and nothing is answered after it, until `fail?count=0`
@@ -533,12 +552,34 @@ class FakeDrive {
         Console.log("READY");
         Console.flush();  // a test waits for this line
         while (true) {
-            int connection = self.server.acceptConn();
+            long long now = MonotonicClock.milliseconds();
+            long long waitMs = 1000LL;
+            if (self.pending.length > 0) {
+                Vector<FakePending> still = [];
+                for item in self.pending {
+                    if (now >= item.deliverAt) {
+                        self.server.respond(item.connection, item.response);
+                        self.server.closeConn(item.connection);
+                    } else {
+                        long long left = item.deliverAt - now;
+                        if (left < waitMs) { waitMs = left; }
+                        still.push(item);
+                    }
+                }
+                self.pending = still;
+            }
+            if (waitMs < 10LL) { waitMs = 10LL; }
+            int connection = SocketPrimitives.acceptConnection(self.server.handle(), MonotonicClock.deadlineAfter(waitMs));
             if (connection < 0) { continue; }
+            self.delayMs = 0;
             HTTPResponse response = HTTPResponse.error(500, "the fake Drive failed\n");
             try { response = self.answer(self.server.readRequest(connection)); } catch (string error) { response = HTTPResponse.error(500, error + "\n"); }
-            self.server.respond(connection, response);
-            self.server.closeConn(connection);
+            if (self.delayMs > 0) {
+                self.pending.push(FakePending(connection, response, MonotonicClock.milliseconds() + (long long)self.delayMs));
+            } else {
+                self.server.respond(connection, response);
+                self.server.closeConn(connection);
+            }
         }
     }
 }

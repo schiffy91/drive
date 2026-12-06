@@ -48,8 +48,8 @@ class ConvergenceScenario {
         try {
             self.machine.waitUntil(f"{settled} && sleep 5 && {settled}", 240);
         } catch (string error) {
-            print(self.machine.succeed(f"drive status --runtime {self.one.runtime}; drive status --runtime {self.two.runtime}; cd {self.one.mount} && find . -type f -exec sha256sum {{}} + | sort -k2 > /tmp/one.list; cd {self.two.mount} && find . -type f -exec sha256sum {{}} + | sort -k2 > /tmp/two.list; diff /tmp/one.list /tmp/two.list | head -30 || true"));
-            print(self.machine.succeed(f"journalctl -u drive-engine.service -u second-engine.service --no-pager | grep 'drive:' | tail -30 || true; echo ---; cat {self.one.store}/dirty/work 2>/dev/null | head -20 || true; echo ---; cat {self.two.store}/dirty/work 2>/dev/null | head -20 || true"));
+            print(self.machine.succeed(f"drive status --runtime {self.one.runtime}; drive status --runtime {self.two.runtime}; (cd {self.one.mount} && find . -type f -exec sha256sum {{}} + | sort -k2 > /tmp/one.list) 2>&1 || true; (cd {self.two.mount} && find . -type f -exec sha256sum {{}} + | sort -k2 > /tmp/two.list) 2>&1 || true; diff /tmp/one.list /tmp/two.list | head -30 || true"));
+            print(self.machine.succeed(f"journalctl -u drive-engine.service -u second-engine.service --no-pager | grep 'drive:' | tail -50 || true; echo ---; cat {self.one.store}/dirty/work 2>/dev/null | head -20 || true; echo ---; cat {self.two.store}/dirty/work 2>/dev/null | head -20 || true; echo ---; getfattr -d -m 'user.drive.' {self.one.store}/tree/shared-*/* {self.two.store}/tree/shared-*/* 2>/dev/null | head -80 || true"));
             throw error;
         }
         string first = self.listing(self.one.mount);
