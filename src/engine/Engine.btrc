@@ -12,6 +12,7 @@ import ../store/StoreFile.btrc;
 import ../status/Held.btrc;
 import ./Mirror.btrc;
 import ./Readers.btrc;
+import ./Thumbnails.btrc;
 import ./Uploader.btrc;
 
 class EngineHeld {  // a request waiting for someone to say whether its reader may download
@@ -40,6 +41,7 @@ class Engine {
     private bool online = true;  // whether the Drive answered last time
     private long long due = 0LL;  // when the change feed is read next
     public Readers readers;
+    public Thumbnails thumbnails = Thumbnails();
     public Uploader uploader;
     public Mirror following() { return self.mirror; }
     public bool places(string declared) { return self.store.place(declared); }
@@ -180,6 +182,7 @@ class Engine {
             }
             file.setAttribute("state", "local");
             file.setAttribute("synced", file.shape());
+            self.thumbnails.onDownloaded(self.store, id);
         }
         return "ok";
     }
@@ -352,7 +355,10 @@ class Engine {
 
     // Files the Drive just added or changed: the ones in pinned folders are downloaded too.
     private void wantFresh() {
+        for id in self.store.thumbChanged { self.thumbnails.onChanged(self.store, id); }
+        self.store.thumbChanged.clear();
         for id in self.store.fresh {
+            self.thumbnails.onChanged(self.store, id);
             string path = self.store.filePath(id);
             if (path.isEmpty() || !self.pinned(self.store.logical(path))) { continue; }
             if (self.wanted.contains(id)) {
@@ -485,6 +491,10 @@ class Engine {
             self.uploader.note(message.substring(5, message.length - 5));
             return;
         }
+        if (message.startsWith("browse\t") && self.doorSpeaks == self.speaks) {
+            self.thumbnails.onBrowse(self.store, message.substring(7, message.length - 7));
+            return;
+        }
         Vector<string> words = Strings.split(message, " ");
         bool opening = words.length == 4 && words.get(0) == "open";
         if (!opening && !(words.length == 6 && words.get(0) == "fetch")) { return; }
@@ -499,6 +509,7 @@ class Engine {
         if (verdict == "ok") {
             self.perform(door, words);
         } else if (verdict == "denied" || self.askCommand.isEmpty()) {
+            if (verdict == "denied" && opening) { self.thumbnails.onWantFile(self.store, words.get(2)); }
             if (verdict == "ask") { self.stopped.put(who.key, who.label); }
             self.refuse(door, words);
         } else {
@@ -541,7 +552,11 @@ class Engine {
     // One line from the command line: what it asks, and the answer.
     private string command(Channel? door, string message) {
         Vector<string> fields = Strings.split(message, "\t");
-        if (fields.length == 4 && fields.get(0) == "take") { return self.store.take(fields.get(2), self.store.real(fields.get(3)), fields.get(1)) + "\n"; }
+        if (fields.length == 4 && fields.get(0) == "take") {
+            string outcome = self.store.take(fields.get(2), self.store.real(fields.get(3)), fields.get(1));
+            if (outcome == "adopted") { self.thumbnails.onDownloadedPath(fields.get(3)); }
+            return outcome + "\n";
+        }
         if (fields.length == 2 && fields.get(0) == "expect") { return self.store.expected(self.store.real(fields.get(1))) + "\n"; }
         if (fields.length == 4 && fields.get(0) == "probe") { return self.store.probe(fields.get(2), self.store.real(fields.get(3)), fields.get(1)) + "\n"; }
         if (fields.length == 3 && fields.get(0) == "bring") {
@@ -780,8 +795,9 @@ class Engine {
             }
             long long wait = self.due - MonotonicClock.milliseconds();
             bool busy = self.online && !self.paused && self.hasReadyDownload() && MonotonicClock.milliseconds() >= self.roomDue;  // pinned files to fetch: only look, do not wait
+            bool thumbBusy = self.online && self.thumbnails.hasWork();
             // While a file is on its way the engine looks ten times a second whether it has arrived, and answers the mount and commands in between.
-            int ready = Channel.wait(door == null ? -1 : door.handle(), listener.handle(), -1, busy || (self.online && self.uploader.unfinished) ? 0 : self.uploader.sending() ? 100 : door == null ? 500 : wait < 0LL ? 0 : wait > 1000LL ? 1000 : (int)wait);
+            int ready = Channel.wait(door == null ? -1 : door.handle(), listener.handle(), -1, busy || thumbBusy || (self.online && self.uploader.unfinished) ? 0 : self.uploader.sending() ? 100 : door == null ? 500 : wait < 0LL ? 0 : wait > 1000LL ? 1000 : (int)wait);
             if ((ready & 1) != 0 && door != null) {
                 while (door.isOpen()) {
                     string message = door.receive();
@@ -807,6 +823,7 @@ class Engine {
             }
             self.tell(door != null && door.isOpen());
             if (busy && ready == 0) { self.download(); }
+            else if (thumbBusy && ready == 0) { self.thumbnails.step(self.api, self.store); }
             if (MonotonicClock.milliseconds() >= self.evictDue) {
                 self.evict(false);
                 self.evictDue = MonotonicClock.milliseconds() + 30000LL;

@@ -13,7 +13,7 @@ let
     ++ lib.mapAttrsToList (location: device: "--place-device ${lib.escapeShellArg "${location}=${device}"}") cfg.placementDevices);
   deny = pkgs.writeText "drive-readers.deny" (builtins.readFile ../src/readers.deny + lib.concatMapStrings (name: "${name}\n") cfg.readers.deny);
   engine = lib.concatStringsSep " " ([
-    "${drive} engine --store ${lib.escapeShellArg cfg.store} --runtime ${runtime} --credentials ${lib.escapeShellArg credentials}"
+    "${drive} engine --store ${lib.escapeShellArg cfg.store} --mount ${lib.escapeShellArg cfg.mountPoint} --runtime ${runtime} --credentials ${lib.escapeShellArg credentials}"
     "--machine ${lib.escapeShellArg config.networking.hostName} --quiet ${toString cfg.quietSeconds} --follow ${toString cfg.followSeconds}"
     "--deny-file ${deny} --budget-files ${toString cfg.readers.budgetFiles} --ask ${programs.askSession}/bin/drive-ask-session"
     "--cache-bytes ${toString cfg.cacheBytes} --free-floor ${toString cfg.freeFloorBytes} --trash-days ${toString cfg.trashDays}"

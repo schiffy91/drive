@@ -6,6 +6,7 @@ exports = [
 	"auth.Login",
 	"engine.Mirror",
 	"engine.Planner",
+	"engine.Thumbnails",
 	"remote.DriveApi",
 	"remote.DriveFile",
 	"remote.Timestamp",

@@ -1,5 +1,7 @@
 import Library.System.CLI;
 import Library.Crypto.Hash;
+import Library.Media.Image.PNG;
+import Library.Media.Image.Pixels;
 import Library.Net.HTTP;
 import Library.Net.Sockets;
 import Library.System.FileSystem;
@@ -341,6 +343,25 @@ class RemoteContract {
         Check.that(root != null && root == "root", "signed-in credentials access the Drive API");
     }
 
+    private void thumbnails() {
+        Image sample = Image(12, 8);
+        sample.fill(RGBA(220, 40, 60));
+        Bytes rawPng = PNG.encode(sample);
+
+        DriveFile photo = self.must(self.api.upload("", "root", "thumb-test.png", self.write("thumb-test.png", "not-fetched-content"), -1LL), "a file for thumbnail test is uploaded");
+        string thumbFile = self.scratch + "/raw-thumb.png";
+        Check.that(File(thumbFile, "wb").writeBytes(rawPng), "wrote raw thumbnail");
+        TransportResponse attached = self.transport.upload("POST", f"{self.base}/__control/thumbnail?id={photo.id}", [], thumbFile, 0LL);
+        Check.that(attached.ok(), "fake Drive accepts a thumbnail for the file");
+        DriveFile described = self.must(self.api.file(photo.id), "file metadata returns thumbnailLink");
+        Check.that(described.thumbnailLink.contains(f"/thumbnails/{photo.id}"), f"thumbnailLink points at the preview endpoint: {described.thumbnailLink}");
+        self.control("log?clear=1");
+        string fetched = self.scratch + "/fetched-thumb.png";
+        Check.that(self.api.downloadThumbnail(described.thumbnailLink, fetched) == 200, "downloadThumbnail fetches the preview");
+        Check.that(FileSystem.readBytes(fetched) == rawPng, "downloaded thumbnail matches exactly");
+        Check.that(!self.control("log").contains("bytes="), "fetching a thumbnail never fetches file content");
+    }
+
     private void secrets() {  // last: judges every request made above
         Vector<string> arguments = Strings.split(FileSystem.readText(self.recorded), "\n");
         int requests = 0;
@@ -363,6 +384,7 @@ class RemoteContract {
         self.resumed();
         self.several();
         self.auth();
+        self.thumbnails();
         self.secrets();
     }
 }

@@ -9,6 +9,7 @@ import ../remote/Timestamp.btrc;
 class FakeEntry {
     public DriveFile file = DriveFile();
     public Bytes content = Bytes();
+    public Bytes thumbnail = Bytes();
     public bool gone = false;  // deleted for good
 }
 
@@ -87,6 +88,7 @@ class FakeDrive {
             value.set("size", JSONValue.makeString(f"{entry.file.size}"));
             value.set("sha256Checksum", JSONValue.makeString(entry.file.sha256));
             value.set("headRevisionId", JSONValue.makeString(entry.file.revision));
+            if (!entry.file.thumbnailLink.isEmpty()) { value.set("thumbnailLink", JSONValue.makeString(entry.file.thumbnailLink)); }
         }
         return value;
     }
@@ -445,6 +447,13 @@ class FakeDrive {
             target.file.modified = self.clock;
             self.changed(target);
             return HTTPResponse.json(self.describe(target).stringify());
+        } else if (action == "thumbnail") {  // attach or replace a Drive preview thumbnail for an entry
+            FakeEntry? target = self.entry(query.getOrDefault("id", ""));
+            if (target == null) { return self.missing(); }
+            target.thumbnail = request.bodyBytes;
+            target.file.thumbnailLink = request.bodyBytes.length == 0 ? "" : f"http://{request.header("host")}/thumbnails/{target.file.id}?v={target.file.version + 1LL}";
+            self.changed(target);
+            return HTTPResponse.json(self.describe(target).stringify());
         } else if (action == "delete") {  // gone for good, as after the trash is emptied
             FakeEntry? target = self.entry(query.getOrDefault("id", ""));
             if (target == null) { return self.missing(); }
@@ -490,6 +499,12 @@ class FakeDrive {
         if (path.startsWith(f"{files}/")) { return self.file(request, HTTPUrl.decode(path.substring(files.length + 1, path.length - files.length - 1))); }
         if (path == "/drive/v3/changes/startPageToken") { return HTTPResponse.json(f"{{\"startPageToken\":\"{self.position}\"}}"); }
         if (path == "/drive/v3/changes") { return self.changes(request); }
+        if (path.startsWith("/thumbnails/")) {
+            FakeEntry? found = self.entry(HTTPUrl.decode(path.substring(12, path.length - 12)));
+            if (found == null || found.thumbnail.length == 0) { return self.missing(); }
+            bool png = found.thumbnail.length >= 4 && found.thumbnail.get(0) == 0x89 && found.thumbnail.get(1) == 0x50;
+            return HTTPResponse.bytes(200, png ? "image/png" : "image/jpeg", found.thumbnail);
+        }
         if (path == uploads) { return self.openUpload(request, ""); }
         if (path.startsWith(f"{uploads}/")) { return self.openUpload(request, HTTPUrl.decode(path.substring(uploads.length + 1, path.length - uploads.length - 1))); }
         if (path.startsWith("/upload/session/")) { return self.finishUpload(request, path.substring(16, path.length - 16)); }

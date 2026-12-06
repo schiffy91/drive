@@ -178,6 +178,13 @@ class Drive {
         engine.uploader.overwriteConflicts = options.has("--overwrite-conflicts");
         engine.following().deleteLimit = engine.uploader.deleteLimit;
         engine.following().catchupPages = options.option("--catchup-pages", "200").toInt();
+        engine.thumbnails.mount = options.option("--mount", "");
+        string cacheBase = Environment.get("XDG_CACHE_HOME", "");
+        if (cacheBase.isEmpty()) {
+            string home = Environment.get("HOME", "");
+            if (!home.isEmpty()) { cacheBase = f"{home}/.cache"; }
+        }
+        engine.thumbnails.cacheDir = options.option("--thumbnails", cacheBase.isEmpty() ? "" : f"{cacheBase}/thumbnails");
         Console.log("READY");
         Console.flush();
         engine.run();

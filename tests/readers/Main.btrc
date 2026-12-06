@@ -87,12 +87,122 @@ class ReadersScenario {
         Check.that(self.downloaded("Free") == 6, "which is what the allowance is there to stop");
     }
 
+    private void thumbnails() {
+        print("Not-downloaded files get previews from the Drive when their folder is opened, without fetching content");
+        string mount = self.drive.mount;
+        string thumbs = "/var/lib/drive-test/thumbs";
+        self.machine.succeed(f"rm -rf {thumbs} && mkdir -p {thumbs}");
+        self.machine.succeed(
+            "python3 - <<'PY'\n"
+            + "import base64, struct, zlib\n"
+            + "def make_png(path, w, h, rgb):\n"
+            + "    def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)\n"
+            + "    raw = b''.join(b'\\x00' + bytes(rgb) * w for _ in range(h))\n"
+            + "    data = b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')\n"
+            + "    open(path, 'wb').write(data)\n"
+            + "make_png('/tmp/thumb-red.png', 24, 16, (220, 40, 40))\n"
+            + "make_png('/tmp/thumb-green.png', 32, 20, (40, 200, 80))\n"
+            + "make_png('/tmp/thumb-blue.png', 16, 16, (40, 80, 220))\n"
+            + "make_png('/tmp/local-preview.png', 10, 10, (10, 20, 30))\n"
+            + "# Valid 1x1 baseline JPEG (JFIF)\n"
+            + "open('/tmp/thumb-one.jpg', 'wb').write(base64.b64decode(\n"
+            + "    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRof'\n"
+            + "    'Hh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAAB'\n"
+            + "    'AAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=='\n"
+            + "))\n"
+            + "PY"
+        );
+        self.machine.succeed(
+            "cat > /tmp/inspect_thumb.py <<'PY'\n"
+            + "import hashlib, os, struct, sys, urllib.parse\n"
+            + "mode, cache_dir, mount_path = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            + "uri = 'file://' + urllib.parse.quote(mount_path, safe=\"/-._~!$&'()*+,;=:@\")\n"
+            + "name = hashlib.md5(uri.encode()).hexdigest() + '.png'\n"
+            + "if mode == 'path':\n"
+            + "    print(os.path.join(cache_dir, 'normal', name))\n"
+            + "    sys.exit(0)\n"
+            + "for tier in ('normal', 'large'):\n"
+            + "    p = os.path.join(cache_dir, tier, name)\n"
+            + "    if not os.path.exists(p): sys.exit(1)\n"
+            + "    data = open(p, 'rb').read()\n"
+            + "    if data[:8] != b'\\x89PNG\\r\\n\\x1a\\n': sys.exit(2)\n"
+            + "    pos, meta, w, h = 8, {}, 0, 0\n"
+            + "    while pos + 12 <= len(data):\n"
+            + "        ln = struct.unpack('>I', data[pos:pos+4])[0]\n"
+            + "        kind = data[pos+4:pos+8]\n"
+            + "        body = data[pos+8:pos+8+ln]\n"
+            + "        if kind == b'IHDR': w, h = struct.unpack('>II', body[:8])\n"
+            + "        elif kind == b'tEXt':\n"
+            + "            k, v = body.split(b'\\x00', 1)\n"
+            + "            meta[k.decode()] = v.decode()\n"
+            + "        pos += 12 + ln\n"
+            + "    if tier == 'normal':\n"
+            + "        print(f\"{w}x{h}|{meta.get('Thumb::URI','')}|{meta.get('Thumb::MTime','')}|{meta.get('Thumb::Size','')}|{meta.get('Software','')}\")\n"
+            + "PY"
+        );
+        string photos = self.drive.folder("root", "Photos");
+        string unopened = self.drive.folder("root", "Unopened");
+        self.drive.put(photos, "pic.png", "f1.bin");
+        self.drive.put(photos, "my%20pic%20%231.jpg", "f2.bin");
+        self.drive.put(unopened, "hidden.png", "f2.bin");
+        self.restart(f"--budget-files 3 --mount {mount} --thumbnails {thumbs}");
+        self.machine.waitUntil(f"test -e {mount}/Photos/pic.png && test -e '{mount}/Photos/my pic #1.jpg' && test -e {mount}/Unopened/hidden.png");
+        string picId = self.drive.id("Photos/pic.png");
+        string jpgId = self.machine.succeed(f"getfattr --absolute-names -n user.drive.id --only-values '{self.drive.store}/tree/Photos/my pic #1.jpg'").trim();
+        string hiddenId = self.drive.id("Unopened/hidden.png");
+        self.machine.succeed(f"curl -sS -X POST '{self.drive.fake}/__control/thumbnail?id={picId}' --data-binary @/tmp/thumb-red.png -o /dev/null");
+        self.machine.succeed(f"curl -sS -X POST '{self.drive.fake}/__control/thumbnail?id={jpgId}' --data-binary @/tmp/thumb-one.jpg -o /dev/null");
+        self.machine.succeed(f"curl -sS -X POST '{self.drive.fake}/__control/thumbnail?id={hiddenId}' --data-binary @/tmp/thumb-blue.png -o /dev/null");
+        self.machine.waitUntil(f"test -n \"$(getfattr --absolute-names -n user.drive.thumbnail --only-values {self.drive.store}/tree/Photos/pic.png 2>/dev/null)\" && test -n \"$(getfattr --absolute-names -n user.drive.thumbnail --only-values '{self.drive.store}/tree/Photos/my pic #1.jpg' 2>/dev/null)\" && test -n \"$(getfattr --absolute-names -n user.drive.thumbnail --only-values {self.drive.store}/tree/Unopened/hidden.png 2>/dev/null)\"");
+        self.drive.control("log?clear=1");
+        self.machine.succeed("sleep 2");
+        Check.equal(self.machine.succeed(f"find {thumbs} -name '*.png' | wc -l").trim(), "0", "previews are not fetched for folders nobody opened");
+        Check.that(!self.drive.control("log").contains("/thumbnails/"), "no thumbnail request is made before a folder is opened");
+
+        // Opening Photos fetches pic.png's and 'my pic #1.jpg's previews without fetching content, and leaves Unopened untouched.
+        self.machine.succeed(f"ls {mount}/Photos > /dev/null");
+        self.machine.waitUntil(f"python3 /tmp/inspect_thumb.py check {thumbs} {mount}/Photos/pic.png >/dev/null 2>&1 && python3 /tmp/inspect_thumb.py check {thumbs} '{mount}/Photos/my pic #1.jpg' >/dev/null 2>&1");
+        string expectedMtime = self.machine.succeed(f"stat -c %Y {mount}/Photos/pic.png").trim();
+        string expectedSize = self.machine.succeed(f"stat -c %s {mount}/Photos/pic.png").trim();
+        string info = self.machine.succeed(f"python3 /tmp/inspect_thumb.py check {thumbs} {mount}/Photos/pic.png").trim();
+        Check.equal(info, f"24x16|file://{mount}/Photos/pic.png|{expectedMtime}|{expectedSize}|drive", "the cached thumbnail carries exact Freedesktop metadata and image dimensions");
+        string jpgMtime = self.machine.succeed(f"stat -c %Y '{mount}/Photos/my pic #1.jpg'").trim();
+        string jpgInfo = self.machine.succeed(f"python3 /tmp/inspect_thumb.py check {thumbs} '{mount}/Photos/my pic #1.jpg'").trim();
+        Check.equal(jpgInfo, f"1x1|file://{mount}/Photos/my%20pic%20%231.jpg|{jpgMtime}|{expectedSize}|drive", "JPEG thumbnails convert to Freedesktop PNG with percent-encoded URI");
+        Check.equal(self.drive.state("Photos/pic.png"), "cloud", "the file is still not downloaded");
+        Check.equal(self.machine.succeed(f"getfattr --absolute-names -n user.drive.state --only-values '{self.drive.store}/tree/Photos/my pic #1.jpg'").trim(), "cloud", "the JPEG file is still not downloaded");
+        string log = self.drive.control("log?clear=1");
+        Check.that(log.contains(f"GET /thumbnails/{picId}") && log.contains(f"GET /thumbnails/{jpgId}") && !log.contains(f"GET /thumbnails/{hiddenId}") && !log.contains("bytes="), f"only the opened folder's thumbnails were fetched, with zero content reads: {log}");
+        self.machine.fail(f"python3 /tmp/inspect_thumb.py check {thumbs} {mount}/Unopened/hidden.png");
+
+        // Changing the file on the Drive replaces its cached preview with the updated one.
+        self.drive.change(picId, "f3.bin");
+        self.machine.succeed(f"curl -sS -X POST '{self.drive.fake}/__control/thumbnail?id={picId}' --data-binary @/tmp/thumb-green.png -o /dev/null");
+        self.machine.waitUntil(f"python3 /tmp/inspect_thumb.py check {thumbs} {mount}/Photos/pic.png 2>/dev/null | grep -q '^32x20|'");
+        string nextMtime = self.machine.succeed(f"stat -c %Y {mount}/Photos/pic.png").trim();
+        string nextInfo = self.machine.succeed(f"python3 /tmp/inspect_thumb.py check {thumbs} {mount}/Photos/pic.png").trim();
+        Check.equal(nextInfo, f"32x20|file://{mount}/Photos/pic.png|{nextMtime}|{expectedSize}|drive", "the preview is replaced with updated dimensions and mtime when the file changes on the Drive");
+        Check.equal(self.drive.state("Photos/pic.png"), "cloud", "updating the preview still downloads none of the file's content");
+
+        // Once the file is downloaded, the Drive-sourced preview is removed so the file manager previews from local content.
+        self.machine.succeed(f"cat {mount}/Photos/pic.png > /dev/null");
+        Check.equal(self.drive.state("Photos/pic.png"), "local", "reading downloads the file");
+        string normalPath = self.machine.succeed(f"python3 /tmp/inspect_thumb.py path {thumbs} {mount}/Photos/pic.png").trim();
+        Check.that(self.machine.succeed(f"test ! -e '{normalPath}' && echo gone").trim() == "gone", "Drive-sourced preview is removed once downloaded so Dolphin generates from local content");
+        self.machine.succeed(f"cp /tmp/local-preview.png '{normalPath}'");
+        self.drive.control("log?clear=1");
+        self.machine.succeed(f"sleep 2 && ls {mount}/Photos > /dev/null && sleep 2");
+        Check.that(!self.drive.control("log").contains(f"/thumbnails/{picId}"), "a downloaded file never fetches a Drive preview again");
+        self.machine.succeed(f"cmp '{normalPath}' /tmp/local-preview.png");
+    }
+
     public void check() {
         self.prepare();
         self.nobodyToAsk();
         self.asked();
         self.listed();
         self.withoutTheRule();
+        self.thumbnails();
     }
 }
 

@@ -12,8 +12,9 @@ class DriveFile {  // one entry of the Drive, as the API describes it
     public string revision = "";  // changes when the content does
     public long long version = 0LL;  // changes on any change
     public bool trashed = false;
+    public string thumbnailLink = "";
 
-    class string fields() { return "id,name,parents,mimeType,size,modifiedTime,sha256Checksum,headRevisionId,version,trashed"; }
+    class string fields() { return "id,name,parents,mimeType,size,modifiedTime,sha256Checksum,headRevisionId,version,trashed,thumbnailLink"; }
 
     class string folderType() { return "application/vnd.google-apps.folder"; }
 
@@ -36,6 +37,7 @@ class DriveFile {  // one entry of the Drive, as the API describes it
         file.revision = value.get("headRevisionId").asString();
         file.version = value.get("version").asString().toLong();
         file.trashed = value.get("trashed").asBool();
+        file.thumbnailLink = value.get("thumbnailLink").asString();
         return file;
     }
 }

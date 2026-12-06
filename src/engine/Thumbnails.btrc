@@ -1,0 +1,380 @@
+import Library.Core.Collections.Array;
+import Library.Crypto.Hash.CRC32;
+import Library.Media.Image.JPEG;
+import Library.Media.Image.PNG;
+import Library.Media.Image.Pixels;
+import Library.System.FileSystem;
+
+import ../remote/DriveApi.btrc;
+import ../remote/DriveFile.btrc;
+import ../store/Store.btrc;
+import ../store/StoreFile.btrc;
+
+// RFC 1321 MD5, used only for Freedesktop thumbnail cache filenames (`md5(uri).png`).
+class MD5 {
+    class unsigned int rotl(unsigned int x, unsigned int c) { return (x << c) | (x >> (32u - c)); }
+
+    class string hex(string text) {
+        Bytes message = Bytes.fromString(text);
+        unsigned long long bitLength = (unsigned long long)message.length * 8ULL;
+        message.append(0x80);
+        while (message.length % 64 != 56) { message.append(0); }
+        message.appendU64LE(bitLength);
+
+        Vector<unsigned int> shifts = [
+            7u, 12u, 17u, 22u, 7u, 12u, 17u, 22u, 7u, 12u, 17u, 22u, 7u, 12u, 17u, 22u,
+            5u, 9u, 14u, 20u, 5u, 9u, 14u, 20u, 5u, 9u, 14u, 20u, 5u, 9u, 14u, 20u,
+            4u, 11u, 16u, 23u, 4u, 11u, 16u, 23u, 4u, 11u, 16u, 23u, 4u, 11u, 16u, 23u,
+            6u, 10u, 15u, 21u, 6u, 10u, 15u, 21u, 6u, 10u, 15u, 21u, 6u, 10u, 15u, 21u
+        ];
+        Vector<unsigned int> constants = [
+            0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+            0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+            0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+            0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+            0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+            0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+            0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+            0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+            0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+            0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+            0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+            0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+            0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+            0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+            0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+            0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
+        ];
+
+        unsigned int a0 = 0x67452301u;
+        unsigned int b0 = 0xefcdab89u;
+        unsigned int c0 = 0x98badcfeu;
+        unsigned int d0 = 0x10325476u;
+        Array<unsigned int> words = Array(16);
+
+        for (int block = 0; block < message.length; block += 64) {
+            for (int w = 0; w < 16; w++) { words.set(w, message.readU32LE(block + w * 4)); }
+            unsigned int a = a0;
+            unsigned int b = b0;
+            unsigned int c = c0;
+            unsigned int d = d0;
+            for (int i = 0; i < 64; i++) {
+                unsigned int f = 0u;
+                int g = 0;
+                if (i < 16) {
+                    f = (b & c) | ((~b) & d);
+                    g = i;
+                } else if (i < 32) {
+                    f = (d & b) | ((~d) & c);
+                    g = (5 * i + 1) % 16;
+                } else if (i < 48) {
+                    f = b ^ c ^ d;
+                    g = (3 * i + 5) % 16;
+                } else {
+                    f = c ^ (b | (~d));
+                    g = (7 * i) % 16;
+                }
+                unsigned int sum = a + f + constants.get(i) + words.get(g);
+                a = d;
+                d = c;
+                c = b;
+                b = b + MD5.rotl(sum, shifts.get(i));
+            }
+            a0 = a0 + a;
+            b0 = b0 + b;
+            c0 = c0 + c;
+            d0 = d0 + d;
+        }
+
+        Bytes digest = Bytes();
+        digest.appendU32LE(a0);
+        digest.appendU32LE(b0);
+        digest.appendU32LE(c0);
+        digest.appendU32LE(d0);
+        return digest.toHex();
+    }
+}
+
+// Populates the desktop thumbnail cache (`~/.cache/thumbnails`) for not-downloaded files from the Drive's
+// own `thumbnailLink`, only for folders someone actually opens, without ever fetching file content.
+class Thumbnails {
+    public string mount = "";
+    public string cacheDir = "";
+    private CRC32 crc = CRC32();
+    private Map<string, bool> opened = {};  // logical folders opened through the mount
+    private Vector<string> queue = [];
+    private Map<string, bool> queued = {};
+    private Map<string, string> done = {};  // file id -> "shape|link" already written or skipped
+
+    public bool enabled() { return !self.mount.isEmpty() && !self.cacheDir.isEmpty(); }
+
+    public bool hasWork() { return self.enabled() && self.queue.length > 0; }
+
+    class bool uriLiteral(int b) {
+        if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return true; }
+        return b == '/' || b == '-' || b == '.' || b == '_' || b == '~'
+            || b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')'
+            || b == '*' || b == '+' || b == ',' || b == ';' || b == '=' || b == ':' || b == '@';
+    }
+
+    // Canonical `file:///...` URI matching `QUrl::fromLocalFile(path).toEncoded(FullyEncoded)`.
+    class string fileUri(string absolutePath) {
+        Bytes raw = Bytes.fromString(absolutePath);
+        string hex = "0123456789ABCDEF";
+        StringBuilder out = StringBuilder();
+        out.append("file://");
+        for (int i = 0; i < raw.length; i++) {
+            int b = raw.get(i);
+            if (Thumbnails.uriLiteral(b)) {
+                out.appendChar((char)b);
+            } else {
+                out.appendChar('%');
+                out.appendChar(hex.charAt((b >> 4) & 15));
+                out.appendChar(hex.charAt(b & 15));
+            }
+        }
+        return out.toString();
+    }
+
+    class string cacheName(string uri) { return MD5.hex(uri) + ".png"; }
+
+    class bool isPng(Bytes raw) {
+        return raw.length >= 33
+            && raw.get(0) == 0x89 && raw.get(1) == 0x50 && raw.get(2) == 0x4e && raw.get(3) == 0x47
+            && raw.get(4) == 0x0d && raw.get(5) == 0x0a && raw.get(6) == 0x1a && raw.get(7) == 0x0a;
+    }
+
+    class bool isJpeg(Bytes raw) { return raw.length >= 4 && raw.get(0) == 0xff && raw.get(1) == 0xd8; }
+
+    private Bytes textChunk(string keyword, string value) {
+        Bytes payload = Bytes.fromString(keyword);
+        payload.append(0);
+        payload.appendBytes(Bytes.fromString(value));
+        Bytes typeAndData = Bytes.fromString("tEXt");
+        typeAndData.appendBytes(payload);
+        Bytes chunk = Bytes();
+        chunk.appendU32BE((unsigned int)payload.length);
+        chunk.appendBytes(typeAndData);
+        chunk.appendU32BE(self.crc.crc(typeAndData, 0, typeAndData.length));
+        return chunk;
+    }
+
+    // Convert a PNG or JPEG thumbnail into a Freedesktop-tagged PNG carrying Thumb::URI, Thumb::MTime, Thumb::Size, and Software.
+    public Bytes preparePng(Bytes raw, string uri, long long mtimeSecs, long long fileSize) {
+        Bytes png = Bytes();
+        try {
+            if (Thumbnails.isPng(raw)) {
+                PNGHeader.inspect(raw);
+                png = raw;
+            } else if (Thumbnails.isJpeg(raw)) {
+                Image decoded = JPEG.decode(raw, 4194304);
+                png = PNG.encode(decoded);
+            } else {
+                return Bytes();
+            }
+        } catch (string error) {
+            return Bytes();
+        }
+        if (!Thumbnails.isPng(png)) { return Bytes(); }
+
+        Bytes out = Bytes();
+        out.appendSlice(png, 0, 8);
+        int pos = 8;
+        bool inserted = false;
+        while (pos + 12 <= png.length) {
+            unsigned int ulen = png.readU32BE(pos);
+            if (ulen > (unsigned int)(png.length - pos - 12)) { return Bytes(); }
+            int len = (int)ulen;
+            int chunkEnd = pos + 12 + len;
+            string kind = png.slice(pos + 4, pos + 8).toStringLossy();
+            bool skip = false;
+            if (kind == "tEXt") {
+                int nul = png.findByte(0, pos + 8);
+                if (nul >= pos + 8 && nul < pos + 8 + len) {
+                    string key = png.slice(pos + 8, nul).toStringLossy();
+                    if (key.startsWith("Thumb::") || key == "Software") { skip = true; }
+                }
+            }
+            if (!skip) { out.appendSlice(png, pos, 12 + len); }
+            if (kind == "IHDR" && !inserted) {
+                out.appendBytes(self.textChunk("Thumb::URI", uri));
+                out.appendBytes(self.textChunk("Thumb::MTime", f"{mtimeSecs}"));
+                out.appendBytes(self.textChunk("Thumb::Size", f"{fileSize}"));
+                out.appendBytes(self.textChunk("Software", "drive"));
+                inserted = true;
+            }
+            pos = chunkEnd;
+            if (kind == "IEND") { break; }
+        }
+        return inserted ? out : Bytes();
+    }
+
+    // Whether a cached PNG in `~/.cache/thumbnails` was written by `drive` (so we never remove one Dolphin made from local content).
+    class bool isDriveThumbnail(Bytes png) {
+        if (!Thumbnails.isPng(png)) { return false; }
+        int pos = 8;
+        while (pos + 12 <= png.length) {
+            unsigned int ulen = png.readU32BE(pos);
+            if (ulen > (unsigned int)(png.length - pos - 12)) { return false; }
+            int len = (int)ulen;
+            string kind = png.slice(pos + 4, pos + 8).toStringLossy();
+            if (kind == "tEXt") {
+                int nul = png.findByte(0, pos + 8);
+                if (nul >= pos + 8 && nul < pos + 8 + len) {
+                    string key = png.slice(pos + 8, nul).toStringLossy();
+                    string val = png.slice(nul + 1, pos + 8 + len).toStringLossy();
+                    if (key == "Software" && val == "drive") { return true; }
+                }
+            }
+            pos = pos + 12 + len;
+            if (kind == "IEND") { break; }
+        }
+        return false;
+    }
+
+    private string mountBase() {
+        string base = self.mount;
+        while (base.length > 1 && base.endsWith("/")) { base = base.substring(0, base.length - 1); }
+        return base;
+    }
+
+    private string mountPath(string logical) {
+        string base = self.mountBase();
+        return logical.isEmpty() ? base : f"{base}/{logical}";
+    }
+
+    private void removeCached(string logical, bool onlyOurs) {
+        if (!self.enabled() || logical.isEmpty()) { return; }
+        string name = Thumbnails.cacheName(Thumbnails.fileUri(self.mountPath(logical)));
+        for tier in ["normal", "large"] {
+            string target = f"{self.cacheDir}/{tier}/{name}";
+            if (!FileSystem.exists(target)) { continue; }
+            if (!onlyOurs || Thumbnails.isDriveThumbnail(FileSystem.readBytes(target))) { FileSystem.removeIfExists(target); }
+        }
+    }
+
+    private void enqueue(string id) {
+        if (id.isEmpty() || self.queued.has(id)) { return; }
+        self.queued.put(id, true);
+        self.queue.push(id);
+    }
+
+    // A folder was opened through the mount: queue Drive thumbnails for its immediate cloud files only.
+    public void onBrowse(Store store, string folder) {
+        if (!self.enabled()) { return; }
+        self.opened.put(folder, true);
+        if (store.unavailable(folder)) { return; }
+        string real = store.real(folder);
+        if (!FileSystem.isDir(real)) { return; }
+        for entry in StorePaths.kinds(real) {
+            if (!entry.startsWith("f")) { continue; }
+            string child = f"{real}/{entry.substring(1, entry.length - 1)}";
+            StoreFile? held = StoreFile.open(child);
+            if (held == null || held.attribute("state") != "cloud") { continue; }
+            string id = held.attribute("id");
+            string link = held.attribute("thumbnail");
+            if (id.isEmpty() || link.isEmpty()) { continue; }
+            string stamp = f"{held.shape()}|{link}";
+            if (self.done.getOrDefault(id, "") == stamp) { continue; }
+            self.enqueue(id);
+        }
+    }
+
+    // A thumbnailer asked to open a cloud file directly: queue its Drive thumbnail (never its content).
+    public void onWantFile(Store store, string id) {
+        if (!self.enabled() || id.isEmpty()) { return; }
+        StoreFile? held = store.file(id);
+        if (held == null || held.attribute("state") != "cloud") { return; }
+        string link = held.attribute("thumbnail");
+        if (link.isEmpty()) { return; }
+        string stamp = f"{held.shape()}|{link}";
+        if (self.done.getOrDefault(id, "") == stamp) { return; }
+        self.enqueue(id);
+    }
+
+    // A file changed or arrived from the Drive: drop any stale Drive preview, and re-fetch if its folder was opened.
+    public void onChanged(Store store, string id) {
+        if (!self.enabled() || id.isEmpty()) { return; }
+        self.done.remove(id);
+        string path = store.filePath(id);
+        if (path.isEmpty()) { return; }
+        string logical = store.logical(path);
+        self.removeCached(logical, true);
+        string parent = PathTools.dirname(logical);
+        if (parent == ".") { parent = ""; }
+        if (!self.opened.has(parent)) { return; }
+        StoreFile? held = store.file(id);
+        if (held == null || held.attribute("state") != "cloud" || held.attribute("thumbnail").isEmpty()) { return; }
+        self.enqueue(id);
+    }
+
+    // A file is now downloaded locally: remove any Drive-sourced preview so the file manager renders from its content.
+    public void onDownloaded(Store store, string id) {
+        if (!self.enabled() || id.isEmpty()) { return; }
+        self.done.remove(id);
+        string path = store.filePath(id);
+        if (path.isEmpty()) { return; }
+        self.removeCached(store.logical(path), true);
+    }
+
+    public void onDownloadedPath(string logical) {
+        if (!self.enabled() || logical.isEmpty()) { return; }
+        self.removeCached(logical, true);
+    }
+
+    // Fetch and cache one queued thumbnail. Returns true when a thumbnail was written.
+    public bool step(DriveApi api, Store store) {
+        if (!self.enabled() || self.queue.length == 0) { return false; }
+        string id = self.queue.get(0);
+        self.queue.remove(0);
+        self.queued.remove(id);
+        StoreFile? held = store.file(id);
+        string path = store.filePath(id);
+        if (held == null || path.isEmpty() || held.attribute("state") != "cloud") { return false; }
+        string link = held.attribute("thumbnail");
+        if (link.isEmpty()) { return false; }
+        string stamp = f"{held.shape()}|{link}";
+        if (self.done.getOrDefault(id, "") == stamp) { return false; }
+        held.close();
+
+        string part = store.temporary("thumb");
+        int status = api.downloadThumbnail(link, part);
+        if (status == 401 || status == 403 || status == 404 || status == 410) {
+            DriveFile? fresh = api.file(id);
+            if (fresh != null && !fresh.thumbnailLink.isEmpty() && fresh.thumbnailLink != link) {
+                link = fresh.thumbnailLink;
+                StoreFile? writable = store.file(id, true);
+                if (writable != null) { writable.setAttribute("thumbnail", link); }
+                status = api.downloadThumbnail(link, part);
+            }
+        }
+        if (status != 200) {
+            StorePaths.remove(part);
+            if (status >= 400 && status < 500 && status != 429) { self.done.put(id, stamp); }
+            return false;
+        }
+        Bytes raw = FileSystem.readBytes(part);
+        StorePaths.remove(part);
+
+        StoreFile? after = store.file(id);
+        string afterPath = store.filePath(id);
+        if (after == null || afterPath.isEmpty() || after.attribute("state") != "cloud") { return false; }
+        string logical = store.logical(afterPath);
+        string uri = Thumbnails.fileUri(self.mountPath(logical));
+        Bytes png = self.preparePng(raw, uri, after.modified() / 1000LL, after.size());
+        string finalStamp = f"{after.shape()}|{link}";
+        if (png.isEmpty()) {
+            self.done.put(id, finalStamp);
+            return false;
+        }
+        string name = Thumbnails.cacheName(uri);
+        FileSystem.mkdirp(self.cacheDir, 0o700);
+        for tier in ["normal", "large"] {
+            string dir = f"{self.cacheDir}/{tier}";
+            FileSystem.mkdirp(dir, 0o700);
+            FileSystem.writeAtomicBytes(f"{dir}/{name}", png, 0o600);
+        }
+        self.done.put(id, finalStamp);
+        return true;
+    }
+}

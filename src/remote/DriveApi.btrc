@@ -313,6 +313,25 @@ class DriveApi {
         return page;
     }
 
+    // Download a Drive `thumbnailLink` into `path` without touching `failure` or `strikes`: a missing preview is not an offline Drive.
+    // Links on `apiBase` carry the Bearer token; external signed Google thumbnail hosts are fetched unauthenticated first.
+    public int downloadThumbnail(string url, string path) {
+        if (url.isEmpty()) { return 0; }
+        bool sameHost = url.startsWith(self.apiBase + "/");
+        if (!sameHost) {
+            TransportResponse response = self.transport.download(url, [], path);
+            if (response.status != 401 && response.status != 403) { return response.status; }
+        }
+        if (!self.authorize()) { return 0; }
+        TransportResponse response = self.transport.download(url, self.headers([]), path);
+        if (response.status == 401) {
+            self.accessToken = "";
+            if (!self.authorize()) { return 0; }
+            response = self.transport.download(url, self.headers([]), path);
+        }
+        return response.status;
+    }
+
     // Bytes first..last of a file's content into `path`. False leaves `failure` set.
     public bool download(string id, long long first, long long last, string path) {
         for (int attempt = 0; attempt < self.attempts; attempt++) {

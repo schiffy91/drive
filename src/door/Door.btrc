@@ -74,6 +74,8 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
     public Volumes volumes;  // the folders kept on other volumes
     private Vector<int> showing = [];  // for each: 1 shown, 0 unavailable, -1 not looked at yet
     private long long looked = 0LL;
+    private string lastBrowsed = "";
+    private long long lastBrowsedAt = 0LL;
 
     public Door(string store, string socket) {
         self.store = store;
@@ -225,7 +227,17 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
         reply.done();
     }
 
-    public void openDirectory(UserspaceOpenReply reply, long node) { self.inner.openDirectory(reply, node); }
+    public void openDirectory(UserspaceOpenReply reply, long node) {
+        self.inner.openDirectory(reply, node);
+        Channel? engine = self.asked();
+        if (engine == null) { return; }
+        string folder = self.pathOf(node);
+        long long now = MonotonicClock.milliseconds();
+        if (folder == self.lastBrowsed && now - self.lastBrowsedAt < 1000LL) { return; }
+        self.lastBrowsed = folder;
+        self.lastBrowsedAt = now;
+        engine.send(f"browse\t{folder}");
+    }
 
     public void list(UserspaceListReply reply, long node, long handle, long offset) { self.inner.list(reply, node, handle, offset); }
 

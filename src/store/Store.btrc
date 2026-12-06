@@ -368,6 +368,10 @@ class Store {
         held.setAttribute("version", f"{file.version}");
         if (!file.isFolder()) { held.setAttribute("revision", file.isDocument() ? f"v{file.version}" : file.revision); }
         if (!file.sha256.isEmpty()) { held.setAttribute("sha256", file.sha256); }
+        if (!file.isFolder()) {
+            if (!file.thumbnailLink.isEmpty()) { held.setAttribute("thumbnail", file.thumbnailLink); }
+            else { held.removeAttribute("thumbnail"); }
+        }
     }
 
     public void adoptRoot(string id) {  // My Drive itself
@@ -492,6 +496,7 @@ class Store {
     }
 
     public Vector<string> fresh = [];  // ids of files whose contents became wanted, for whoever keeps folders downloaded
+    public Vector<string> thumbChanged = [];  // ids of files whose thumbnail metadata changed on the Drive
 
     // Bring an entry the store has in line with what Drive now says of it.
     public void update(DriveFile file) {
@@ -530,6 +535,11 @@ class Store {
             return;
         }
         bool cloud = held.attribute("state") == "cloud";
+        if (!folder && held.attribute("thumbnail") != file.thumbnailLink) {
+            if (!file.thumbnailLink.isEmpty()) { held.setAttribute("thumbnail", file.thumbnailLink); }
+            else { held.removeAttribute("thumbnail"); }
+            if (cloud) { self.thumbChanged.push(file.id); }
+        }
         if (!folder && held.modified() != file.modified && (cloud || held.attribute("synced") == held.shape())) {  // a file changed here keeps its own time: that time is how the change is known
             held.setModified(file.modified);
             if (!cloud) { held.setAttribute("synced", held.shape()); }  // only the time moved: the file is still what both sides agreed on
@@ -572,7 +582,7 @@ class Store {
     }
 
     private void carry(StoreFile from, StoreFile to) {
-        for name in ["id", "parent", "name", "local", "version", "revision", "sha256", "state", "synced"] {
+        for name in ["id", "parent", "name", "local", "version", "revision", "sha256", "state", "synced", "thumbnail"] {
             string value = from.attribute(name);
             if (!value.isEmpty()) { to.setAttribute(name, value); }
         }
