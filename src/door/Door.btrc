@@ -111,8 +111,12 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
     }
 
     // Tell the engine what is about to change. Written first: a change the journal lacks would never be uploaded.
+    // When the store's disk has no room for the journal, tell the running engine directly so uploads and deletions go on.
     private void note(string kind, string subject) {
-        if (!StorePaths.append(self.store + "/dirty/journal", f"{kind} {subject}")) { Console.error(f"drive: cannot record that {subject} {kind}"); }
+        if (StorePaths.append(self.store + "/dirty/journal", f"{kind} {subject}")) { return; }
+        Channel? engine = self.asked();
+        if (engine != null && engine.send(f"note {kind} {subject}")) { return; }
+        Console.error(f"drive: cannot record that {subject} {kind}");
     }
 
     public void open(UserspaceOpenReply reply, long node, int flags) {

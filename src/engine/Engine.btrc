@@ -66,6 +66,7 @@ class Engine {
     private bool behind = false;  // more of the change feed is waiting to be read
     private string crowded = "";  // the file last said to have no room on its disk, so that it is said once
     private bool cramped = false;  // the pinned folders are waiting for room on their disk
+    private bool storeFull = false;  // the store's disk has no room to record the change feed position
     private long long roomDue = 0LL;  // when a full disk is looked at again
     public int downloadRetrySeconds = 5;  // initial pause before trying a failed pinned download again; doubles each time
     private Map<string, long long> downloadDue = {};  // id -> monotonic ms before which a failed pinned download waits
@@ -444,6 +445,10 @@ class Engine {
 
     private void answer(Channel door, string message) {
         if (Channel.greeted(message) > 0) { self.doorSpeaks = Channel.greeted(message); }
+        if (message.startsWith("note ") && self.doorSpeaks == self.speaks) {
+            self.uploader.note(message.substring(5, message.length - 5));
+            return;
+        }
         Vector<string> words = Strings.split(message, " ");
         bool opening = words.length == 4 && words.get(0) == "open";
         if (!opening && !(words.length == 6 && words.get(0) == "fetch")) { return; }
@@ -590,7 +595,7 @@ class Engine {
         if (words.length == 1 && words.get(0) == "progress") { return self.progress(door != null && door.isOpen()); }
         if (words.length == 1 && words.get(0) == "status") {
             Vector<string> missing = self.store.missing();
-            return f"{self.online ? "online" : self.refused() ? "sign-in refused" : "offline"}, door {self.doorSays(door != null && door.isOpen())}, {self.store.folderCount()} folders, {self.held.length} waiting, {self.uploader.waiting()} changes to send{self.uploader.driveFull() ? " (the Drive is full)" : ""}{self.behind ? " (catching up with the Drive)" : ""}, {self.wanted.length} to download{self.paused ? " (paused)" : ""}{self.cramped && self.wanted.length > 0 ? " (no room on the disk)" : ""}{self.uploader.refusedSummary()}{self.uploader.braked || self.mirror.braked ? ", deletions held" : ""}{missing.length > 0 ? ", waiting for the volume of " + Strings.join(missing, ", ") : ""}\n";
+            return f"{self.online ? "online" : self.refused() ? "sign-in refused" : "offline"}, door {self.doorSays(door != null && door.isOpen())}, {self.store.folderCount()} folders, {self.held.length} waiting, {self.uploader.waiting()} changes to send{self.uploader.driveFull() ? " (the Drive is full)" : ""}{self.behind ? " (catching up with the Drive)" : ""}, {self.wanted.length} to download{self.paused ? " (paused)" : ""}{self.cramped && self.wanted.length > 0 ? " (no room on the disk)" : ""}{self.storeFull ? ", cannot record the change feed position (no room on the disk)" : ""}{self.uploader.refusedSummary()}{self.uploader.braked || self.mirror.braked ? ", deletions held" : ""}{missing.length > 0 ? ", waiting for the volume of " + Strings.join(missing, ", ") : ""}\n";
         }
         return "unknown command\n";
     }
@@ -646,12 +651,30 @@ class Engine {
             }
             if (!missing.isEmpty()) { return self.online; }  // what the Drive says of that folder could not be applied, and must not be skipped
             int more = self.mirror.step();  // one page at a time: the door is answered between pages, however far behind the store is
+            if (more == -4) {
+                if (!self.storeFull) { Console.error("drive: cannot record the change feed position: no room on the store's disk; changes from the Drive wait until there is"); }
+                self.storeFull = true;
+                self.behind = false;
+                if (!self.online) { Console.error("drive: the Drive answers again"); }
+                self.online = true;  // the Drive answered; the problem is room on this disk
+                return true;
+            }
             if (more == -3) {  // no feed leads from that position to now
                 Console.error("drive: the Drive no longer has the place its changes were read to; reading the whole Drive again. Nothing is removed here: what the Drive deleted meanwhile stays until it is deleted here");
-                if (!self.store.setPosition("")) { throw "Cannot record the change feed position"; }
+                if (!self.store.setPosition("")) {
+                    if (!self.storeFull) { Console.error("drive: cannot record the change feed position: no room on the store's disk; changes from the Drive wait until there is"); }
+                    self.storeFull = true;
+                    self.behind = false;
+                    self.online = true;
+                    return true;
+                }
                 more = 1;  // the next look reads it all
             }
             bool reached = more != -1;
+            if (self.storeFull && more >= 0) {
+                Console.error("drive: room on the store's disk again; reading changes from the Drive");
+                self.storeFull = false;
+            }
             self.behind = more == 1;
             self.wantFresh();
             if (reached != self.online) {
@@ -661,6 +684,11 @@ class Engine {
             self.online = reached;
             return reached;
         } catch (string error) {
+            if (!self.store.canWrite()) {
+                if (!self.storeFull) { Console.error(f"drive: {error}: no room on the store's disk"); }
+                self.storeFull = true;
+                return self.online;
+            }
             Console.error(f"drive: {error}");
             self.online = false;
             return false;

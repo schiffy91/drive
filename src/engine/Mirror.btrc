@@ -116,7 +116,8 @@ class Mirror {
 
     // One page of what changed on the Drive since last time: 0 when the store is now current, 1 when there is
     // more to read, -1 when the Drive could not be reached, -2 when deletions are held for a yes, -3 when the
-    // Drive no longer has the position. Below 0 the position stays where it was.
+    // Drive no longer has the position, -4 when the store's disk has no room to record the position. Below 0
+    // the position stays where it was.
     public int step() {
         string token = self.store.position();
         if (token.isEmpty()) { throw "The store has no change feed position; build it first"; }
@@ -134,23 +135,29 @@ class Mirror {
             self.braked = true;
             return -2;  // the position stays, so nothing is skipped
         }
+        if (!self.store.canWrite()) { return -4; }  // the Drive answered, but the disk has no room to record the position
         if (deletions > 0) { self.store.setStreak(self.streak + deletions); }  // written before they are taken: a restart must not count the batch from nothing
         Vector<DriveChange> waiting = [];  // a new folder's contents can be listed before the folder
-        for change in page.changes {
-            if (!self.apply(change)) { waiting.push(change); }
-        }
-        bool progress = true;
-        while (progress && waiting.length > 0) {
-            progress = false;
-            Vector<DriveChange> still = [];
-            for change in waiting {
-                if (self.apply(change)) { progress = true; }
-                else { still.push(change); }
+        try {
+            for change in page.changes {
+                if (!self.apply(change)) { waiting.push(change); }
             }
-            waiting = still;
+            bool progress = true;
+            while (progress && waiting.length > 0) {
+                progress = false;
+                Vector<DriveChange> still = [];
+                for change in waiting {
+                    if (self.apply(change)) { progress = true; }
+                    else { still.push(change); }
+                }
+                waiting = still;
+            }
+        } catch (string error) {
+            if (!self.store.canWrite()) { return -4; }
+            throw error;
         }
         self.store.skipped += waiting.length;
-        if (!self.store.setPosition(page.next.isEmpty() ? page.resume : page.next)) { throw "Cannot record the change feed position"; }
+        if (!self.store.setPosition(page.next.isEmpty() ? page.resume : page.next)) { return -4; }
         self.braked = false;
         self.streak += deletions;
         if (!page.next.isEmpty()) { return 1; }

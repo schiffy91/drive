@@ -246,6 +246,34 @@ class RefusalScenario {
         Check.that(!self.status().contains("refused"), "and the status no longer speaks of a refusal");
     }
 
+    private void diskCompletelyFull() {
+        print("A disk with no room at all is said as that, not as offline, and sending and trashing go on");
+        self.machine.succeed(f"printf 'before edit\\n' > {self.mount}/edit-full.txt && printf 'to delete\\n' > {self.mount}/trash-full.txt");
+        self.machine.waitUntil(f"test -n \"$(getfattr --absolute-names -n user.drive.id --only-values {self.store}/tree/edit-full.txt 2>/dev/null)\" && test -n \"$(getfattr --absolute-names -n user.drive.id --only-values {self.store}/tree/trash-full.txt 2>/dev/null)\" && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        self.machine.succeed(f"dd if=/dev/zero of={self.store}/filler bs=4096 2>/dev/null || true; dd if=/dev/zero of={self.store}/filler2 bs=512 2>/dev/null || true");
+        Check.equal(self.machine.succeed(f"df --output=avail -B1 {self.store} | tail -1").trim(), "0", "the store's disk is filled to the last block");
+        self.waitsFor("^online.*cannot record the change feed position (no room on the disk)");
+        self.drive.put("root", "while-full.txt", "text");
+        self.drive.put(self.game, "pinned-full.bin", "text");
+        self.machine.succeed("sleep 3");
+        string fullStatus = self.status();
+        Check.that(fullStatus.startsWith("online") && fullStatus.contains("cannot record the change feed position (no room on the disk)"), f"with no room left the engine stays online and says why: {fullStatus}");
+        Check.equal(self.logged("cannot record the change feed position"), "1", "the log says it once, not every poll");
+        Check.that(self.machine.succeed(f"test -e {self.mount}/while-full.txt && echo yes || echo no").trim() == "no", "changes from the Drive wait until the position can be recorded");
+
+        // What does not need room on this disk (sending an in-place edit, trashing on the Drive) goes on.
+        self.machine.succeed(f"printf 'after  edit\\n' | dd of={self.mount}/edit-full.txt conv=notrunc status=none && rm {self.mount}/trash-full.txt");
+        self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py trash-full.txt | grep -q ' True$' && curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py edit-full.txt | grep -q \" $(sha256sum < {self.mount}/edit-full.txt | cut -d' ' -f1) False\"");
+
+        print("When room returns the held page of changes arrives whole");
+        self.machine.succeed(f"rm -f {self.store}/filler {self.store}/filler2");
+        self.machine.waitUntil(f"cmp -s {self.mount}/while-full.txt {self.source}/text && cmp -s {self.store}/tree/Game/pinned-full.bin {self.source}/text");
+        self.waitsFor("^online.* 0 changes to send, 0 to download");
+        Check.that(!self.status().contains("no room") && !self.status().contains("cannot record"), f"the status clears once room is back: {self.status()}");
+        Check.equal(self.machine.succeed(f"cat {self.mount}/edit-full.txt").trim(), "after  edit", "the edit made while full is intact");
+        Check.equal(self.machine.succeed(f"test -e {self.mount}/trash-full.txt && echo yes || echo no").trim(), "no", "and the deletion made while full stayed deleted");
+    }
+
     public void check() {
         self.prepare();
         self.diskFull();
@@ -254,6 +282,7 @@ class RefusalScenario {
         self.busyDrive();
         self.doubted();
         self.refusedUpload();
+        self.diskCompletelyFull();
     }
 }
 

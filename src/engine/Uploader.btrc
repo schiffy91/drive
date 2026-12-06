@@ -208,6 +208,8 @@ class Uploader {
         self.unsorted = true;
     }
 
+    public void note(string line) { self.take(line.trim()); }
+
     private void remember() {  // what is still to do, kept where a restart finds it
         Vector<string> lines = [];
         for path in self.paths { lines.push(f"changed {path}"); }
@@ -218,7 +220,8 @@ class Uploader {
             return;
         }
         string staged = self.store.journal("work.new");
-        if (Path.writeAll(staged, Strings.join(lines, "\n") + "\n")) { StorePaths.rename(staged, work); }
+        if (Path.writeAll(staged, Strings.join(lines, "\n") + "\n") && StorePaths.rename(staged, work)) { return; }
+        StorePaths.remove(staged);
     }
 
     // Read what the door has written since last time.

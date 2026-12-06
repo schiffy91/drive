@@ -47,7 +47,17 @@ class Store {
     public bool setPosition(string position) {
         self.secure();
         string staged = self.temporary("position");
-        return Path.writeAll(staged, position + "\n") && StorePaths.rename(staged, self.root + "/position");
+        if (Path.writeAll(staged, position + "\n") && StorePaths.rename(staged, self.root + "/position")) { return true; }
+        StorePaths.remove(staged);
+        return false;
+    }
+
+    // Whether the store's disk has room to record a new feed position before a page of changes is applied.
+    public bool canWrite() {
+        string probe = self.temporary("position.probe");
+        bool ok = Path.writeAll(probe, "0\n");
+        StorePaths.remove(probe);
+        return ok;
     }
 
     // How many deletions of the batch now being read the change feed has given so far. It is kept beside the
@@ -57,7 +67,7 @@ class Store {
     public void setStreak(int count) {
         string staged = self.temporary("streak");
         if (count <= 0) { StorePaths.remove(self.root + "/streak"); }
-        else if (Path.writeAll(staged, f"{count}\n")) { StorePaths.rename(staged, self.root + "/streak"); }
+        else if (!Path.writeAll(staged, f"{count}\n") || !StorePaths.rename(staged, self.root + "/streak")) { StorePaths.remove(staged); }
     }
 
     private string linkIn(string home, string id) {
