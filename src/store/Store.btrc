@@ -209,6 +209,26 @@ class Store {
 
     public int folderCount() { return self.folders.length; }
 
+    // Every folder id currently in the tree, excluding the root folder itself.
+    public Vector<string> knownFolders() {
+        Vector<string> result = [];
+        for id in self.folders.keys() {
+            if (self.folders.get(id) != self.tree()) { result.push(id); }
+        }
+        return result;
+    }
+
+    // Every file id currently indexed in the main store and attached volumes.
+    public Vector<string> knownFiles() {
+        Vector<string> result = [];
+        for home in self.attachedHomes() {
+            for bucket in FileSystem.listDir(home + "/ids") {
+                for id in FileSystem.listDir(f"{home}/ids/{bucket}") { result.push(id); }
+            }
+        }
+        return result;
+    }
+
     public StoreFile? file(string id, bool write = false) { return StoreFile.open(self.linkPath(id), write); }
 
     // Where a file is in the tree, from what it carries; empty when unknown.

@@ -34,6 +34,7 @@ class FakeDrive {
     private Vector<string> tokens = [];  // every sign-in still good
     private long long clock = 1767261600000LL;  // 2026-01-01T10:00:00Z, one second per change
     private int pageSize = 1000;
+    private int changePageSize = 0;  // 0: use pageSize
     private string garbled = "";  // the entry whose changes the feed reports unreadably
     private int lost = 0;  // uploads to carry out and then answer with an error, as when the answer never arrives
     private int lostStatus = 400;
@@ -206,7 +207,8 @@ class FakeDrive {
         int index = 0;
         while (index < self.feed.length && self.positions.get(index) < start) { index++; }
         int taken = 0;
-        while (index < self.feed.length && taken < self.pageSize) {
+        int limit = self.changePageSize > 0 ? self.changePageSize : self.pageSize;
+        while (index < self.feed.length && taken < limit) {
             FakeEntry entry = self.entries.get(self.feed.get(index));
             JSONValue change = JSONValue.makeObject();
             change.set("fileId", JSONValue.makeString(entry.file.id));
@@ -425,7 +427,11 @@ class FakeDrive {
         } else if (action == "forget") {  // every upload session is gone, as after the week the Drive keeps one
             self.uploads.clear();
         } else if (action == "page") {
-            self.pageSize = query.getOrDefault("size", "1000").toInt();
+            if (query.has("size")) {
+                self.pageSize = query.get("size").toInt();
+                self.changePageSize = 0;
+            }
+            if (query.has("changes")) { self.changePageSize = query.get("changes").toInt(); }
         } else if (action == "log") {
             string lines = Strings.join(self.log, "\n");
             if (query.has("clear")) { self.log.clear(); }

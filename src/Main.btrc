@@ -177,6 +177,7 @@ class Drive {
         engine.uploader.fullSeconds = options.option("--full-wait", "300").toInt();
         engine.uploader.overwriteConflicts = options.has("--overwrite-conflicts");
         engine.following().deleteLimit = engine.uploader.deleteLimit;
+        engine.following().catchupPages = options.option("--catchup-pages", "200").toInt();
         Console.log("READY");
         Console.flush();
         engine.run();

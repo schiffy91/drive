@@ -274,6 +274,52 @@ class RefusalScenario {
         Check.equal(self.machine.succeed(f"test -e {self.mount}/trash-full.txt && echo yes || echo no").trim(), "no", "and the deletion made while full stayed deleted");
     }
 
+    private void farBehind() {
+        print("A store far behind the Drive switches to listing it afresh and carries out deletions");
+        string catchup = self.drive.folder("root", "Catchup");
+        string keepDel = self.drive.folder("root", "KeepDel");
+        for (int n = 1; n <= 6; n++) { self.drive.put(catchup, f"c{n}.txt", "text"); }
+        for (int n = 1; n <= 2; n++) { self.drive.put(keepDel, f"k{n}.txt", "text"); }
+        self.machine.waitUntil(f"test \"$(ls {self.mount}/Catchup | wc -l)\" = 6 && test \"$(ls {self.mount}/KeepDel | wc -l)\" = 2");
+        string k1 = self.drive.id("KeepDel/k1.txt");
+        string k2 = self.drive.id("KeepDel/k2.txt");
+
+        self.drive.stop("drive-engine");
+        self.drive.control("page?changes=2");  // 2 changes per feed page, 1000 files per list page
+        for (int n = 1; n <= 24; n++) { self.drive.put("root", f"many-{n}.txt", "text"); }
+        self.drive.control(f"delete?id={k1}");
+        self.drive.control(f"delete?id={k2}");
+        self.requests();
+        self.drive.startEngine(self.engine + " --catchup-pages 4 --delete-limit 3");
+        self.drive.connected();
+        self.machine.waitUntil(f"cmp -s {self.mount}/many-24.txt {self.source}/text && ! test -e {self.mount}/KeepDel/k1.txt && ! test -e {self.mount}/KeepDel/k2.txt", 60);
+        string reqs = self.requests();
+        int changePages = self.times(reqs, "GET /drive/v3/changes");
+        int listCalls = self.times(reqs, "GET /drive/v3/files");
+        Check.that(changePages <= 8, f"stopped paging the change feed once past the threshold ({changePages} change calls vs 13+ pages)");
+        Check.that(listCalls >= 1, f"caught up by listing the whole Drive ({listCalls} list calls)");
+        Check.that(self.logged("far behind the Drive") != "0" && self.logged("listing the whole Drive to catch up") != "0", "the log says it was far behind and switched to listing");
+        self.machine.succeed(f"test -e {self.store}/trash/{k1} && test -e {self.store}/trash/{k2}");
+
+        print("Deletions found by a catch-up listing still pass through the delete brake");
+        Vector<string> catchupIds = [];
+        for (int n = 1; n <= 6; n++) { catchupIds.push(self.drive.id(f"Catchup/c{n}.txt")); }
+        self.drive.stop("drive-engine");
+        for (int n = 1; n <= 14; n++) { self.drive.put("root", f"burst-{n}.txt", "text"); }  // 7 pages ahead before the deletions appear
+        for id in catchupIds { self.drive.control(f"delete?id={id}"); }
+        self.drive.startEngine(self.engine + " --catchup-pages 4 --delete-limit 3");
+        self.drive.connected();
+        self.waitsFor("far behind the Drive.*deletions held");
+        self.machine.waitUntil(f"cmp -s {self.mount}/burst-14.txt {self.source}/text");
+        Check.equal(self.machine.succeed(f"ls {self.mount}/Catchup | wc -l").trim(), "6", "the six deletions discovered by listing wait for a yes");
+        string held = self.drive.drive("held");
+        Check.that(held.contains("Catchup/c1.txt") && held.contains("Catchup/c6.txt") && held.contains("6 waiting") && held.contains("on the Drive"), f"`drive held` lists the six deletions from the catch-up listing:\n{held}");
+        self.drive.drive("resume");
+        self.machine.waitUntil(f"test \"$(ls {self.mount}/Catchup | wc -l)\" = 0");
+        Check.that(!self.status().contains("far behind") && !self.status().contains("deletions held"), f"after the yes the store is caught up and clear: {self.status()}");
+        self.drive.control("page?size=1000");
+    }
+
     public void check() {
         self.prepare();
         self.diskFull();
@@ -283,6 +329,7 @@ class RefusalScenario {
         self.doubted();
         self.refusedUpload();
         self.diskCompletelyFull();
+        self.farBehind();
     }
 }
 

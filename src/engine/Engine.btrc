@@ -631,7 +631,8 @@ class Engine {
         if (words.length == 1 && words.get(0) == "progress") { return self.progress(door != null && door.isOpen()); }
         if (words.length == 1 && words.get(0) == "status") {
             Vector<string> missing = self.store.missing();
-            return f"{self.online ? "online" : self.refused() ? "sign-in refused" : "offline"}, door {self.doorSays(door != null && door.isOpen())}, {self.store.folderCount()} folders, {self.held.length} waiting, {self.uploader.waiting()} changes to send{self.uploader.driveFull() ? " (the Drive is full)" : ""}{self.behind ? " (catching up with the Drive)" : ""}, {self.wanted.length} to download{self.paused ? " (paused)" : ""}{self.cramped && self.wanted.length > 0 ? " (no room on the disk)" : ""}{self.storeFull ? ", cannot record the change feed position (no room on the disk)" : ""}{self.uploader.refusedSummary()}{self.uploader.braked || self.mirror.braked ? ", deletions held" : ""}{missing.length > 0 ? ", waiting for the volume of " + Strings.join(missing, ", ") : ""}\n";
+            string catching = self.mirror.farBehind() ? f" (far behind the Drive, {self.mirror.feedPages} pages read)" : self.behind ? " (catching up with the Drive)" : "";
+            return f"{self.online ? "online" : self.refused() ? "sign-in refused" : "offline"}, door {self.doorSays(door != null && door.isOpen())}, {self.store.folderCount()} folders, {self.held.length} waiting, {self.uploader.waiting()} changes to send{self.uploader.driveFull() ? " (the Drive is full)" : ""}{catching}, {self.wanted.length} to download{self.paused ? " (paused)" : ""}{self.cramped && self.wanted.length > 0 ? " (no room on the disk)" : ""}{self.storeFull ? ", cannot record the change feed position (no room on the disk)" : ""}{self.uploader.refusedSummary()}{self.uploader.braked || self.mirror.braked ? ", deletions held" : ""}{missing.length > 0 ? ", waiting for the volume of " + Strings.join(missing, ", ") : ""}\n";
         }
         return "unknown command\n";
     }
@@ -650,7 +651,7 @@ class Engine {
         if (self.diskFull()) { lines.push("disk full"); }
         lines.push(f"door {self.doorSays(door)}");
         lines.push(f"paused {self.paused ? "yes" : "no"}");
-        lines.push(f"behind {self.behind ? "yes" : "no"}");
+        lines.push(f"behind {self.behind || self.mirror.farBehind() ? "yes" : "no"}");
         lines.push(f"folders {self.store.folderCount()}");
         long long arrived = self.arrivedBytes > self.queuedBytes ? self.queuedBytes : self.arrivedBytes;
         lines.push(f"download {self.wanted.length} {arrived} {self.queuedBytes}");
