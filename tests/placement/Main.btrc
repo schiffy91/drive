@@ -127,6 +127,50 @@ class PlacementScenario {
         Check.that(self.machine.succeed("journalctl -u drive-engine.service --no-pager").contains("arrived on an empty volume"), "the engine said why it read the Drive again");
     }
 
+    private string stateOnVolume(string name) { return self.machine.succeed(f"getfattr --absolute-names -n user.drive.state --only-values /sd/drive/tree/{name}").trim(); }
+
+    private string blocksOnVolume(string name) { return self.machine.succeed(f"python3 -c 'import os, sys\ntry:\n    os.lseek(os.open(sys.argv[1], os.O_RDONLY), 0, os.SEEK_DATA); print(1)\nexcept OSError:\n    print(0)' /sd/drive/tree/{name}").trim(); }
+
+    private void evictedOnVolume() {
+        print("Unpinned content on a placed volume is given back when that volume runs below the free floor");
+        self.drive.stop("drive-engine");
+        self.drive.startEngine("--quiet 1 --budget-files 0 --delete-limit 0 --pin Games/Library/Sub --free-floor 50000000 --cache-bytes 100000000 --place Games/Library=/sd/drive");
+        self.drive.connected();
+        string libraryId = self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree").trim();
+        for name in ["v1", "v2", "v3", "v4"] {
+            self.machine.succeed(f"head -c 1000000 /dev/urandom > {self.drive.source}/{name}");
+            self.drive.put(libraryId, f"{name}.bin", name);
+        }
+        self.machine.waitUntil(f"test -e {self.mount}/Games/Library/v4.bin");
+        for name in ["v1", "v2", "v3", "v4"] { self.machine.succeed(f"cat {self.mount}/Games/Library/{name}.bin > /dev/null"); }
+        self.drive.control("refuse?on=upload&target=e.bin&status=400");
+        self.machine.succeed(f"echo dirty >> {self.mount}/Games/Library/e.bin");
+        self.machine.waitUntil("journalctl -u drive-engine.service --no-pager | grep -q 'uploading Games/Library/e.bin: The fake refused this request'");
+        self.machine.succeed(f"systemd-run --unit hold-placed --collect /run/current-system/sw/bin/sh -c 'exec 9< {self.mount}/Games/Library/v1.bin; exec /run/current-system/sw/bin/sleep 900'");
+        self.machine.waitUntil("ls -l /proc/$(systemctl show -p MainPID --value hold-placed.service)/fd | grep -q v1.bin");
+        self.machine.succeed("touch -a -d '1999-01-01' /sd/drive/tree/Sub/b.bin && touch -a -d '2000-01-01' /sd/drive/tree/v1.bin && touch -a -d '2000-06-01' /sd/drive/tree/e.bin && touch -a -d '2001-01-01' /sd/drive/tree/v2.bin && touch -a -d '2002-01-01' /sd/drive/tree/v3.bin && touch -a -d '2003-01-01' /sd/drive/tree/v4.bin && touch -a -d '2004-01-01' /sd/drive/tree/c.bin");
+        self.machine.succeed("fallocate -l $(( $(df --output=avail -B1 /sd | tail -1) - 48500000 )) /sd/filler");
+        self.drive.drive("evict");
+        Check.equal(self.stateOnVolume("Sub/b.bin"), "local", "pinned content on the volume is kept");
+        Check.equal(self.stateOnVolume("v1.bin"), "local", "an open file on the volume is kept");
+        Check.equal(self.stateOnVolume("e.bin"), "local", "a locally changed unsent file on the volume is kept");
+        Check.equal(self.stateOnVolume("v2.bin") + self.blocksOnVolume("v2.bin"), "cloud0", "the oldest eligible file on the volume is given back");
+        Check.equal(self.stateOnVolume("v3.bin") + self.blocksOnVolume("v3.bin"), "cloud0", "and the next oldest to bring free space back above the floor");
+        Check.equal(self.stateOnVolume("v4.bin"), "local", "newer files are kept once the floor is met");
+        self.machine.succeed(f"cmp {self.mount}/Games/Library/v2.bin {self.drive.source}/v2");
+        Check.equal(self.stateOnVolume("v2.bin"), "local", "reading an evicted placed file downloads it again");
+
+        print("Eviction leaves files on an unattached volume alone");
+        self.drive.stop("hold-placed");
+        self.drive.control("refuse?count=0");
+        self.machine.succeed("rm -f /sd/filler && umount -l /sd");
+        self.away("while unattached during eviction");
+        self.drive.drive("evict");
+        self.machine.succeed("mount -o loop /var/lib/sd2.img /sd");
+        self.machine.waitUntil(f"cmp -s {self.mount}/Games/Library/v4.bin {self.drive.source}/v4");
+        Check.equal(self.stateOnVolume("v4.bin"), "local", "the file on the detached volume was not touched");
+    }
+
     public void check() {
         self.prepare();
         self.absentAtFirst();
@@ -135,6 +179,7 @@ class PlacementScenario {
         self.takenAway();
         self.back();
         self.replaced();
+        self.evictedOnVolume();
     }
 }
 

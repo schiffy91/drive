@@ -390,35 +390,62 @@ class Engine {
         return false;
     }
 
-    // Give content back when there is more of it than allowed, or too little disk left: the files outside pinned
-    // folders that were opened longest ago, and never one that is open.
+    // Give content back when there is more of it than allowed, or too little disk left on the main store or an
+    // attached placed volume: the files outside pinned folders that were opened longest ago, and never one that is open.
     private string evict(bool now) {
         if (self.cacheBytes <= 0LL && self.freeFloor <= 0LL && !now) { return "no limit is set"; }
-        long long free = StorePaths.freeBytes(self.store.tree());
-        long long lacking = self.freeFloor > 0LL && free >= 0LL && free < self.freeFloor ? self.freeFloor - free : 0LL;
-        if (!now && lacking == 0LL && (self.cacheBytes <= 0LL || self.fetched == 0LL)) { return "nothing to do"; }  // the walk is only worth it when something may have to go
-        self.fetched = 0LL;
-        Vector<string> kept = [];
-        long long total = 0LL;
-        for candidate in self.store.evictable() {
-            Vector<string> parts = Strings.split(candidate, "/");
-            string path = self.store.filePath(parts.get(2));
-            if (path.isEmpty() || self.pinned(self.store.logical(path))) { continue; }
-            kept.push(candidate);
-            total += parts.get(1).toLong();
+        Vector<string> homes = self.store.attachedHomes();
+        Vector<long long> lacking = [];
+        bool floorShort = false;
+        for home in homes {
+            long long free = StorePaths.freeBytes(home + "/tree");
+            long long need = self.freeFloor > 0LL && free >= 0LL && free < self.freeFloor ? self.freeFloor - free : 0LL;
+            lacking.push(need);
+            if (need > 0LL) { floorShort = true; }
         }
-        long long excess = self.cacheBytes > 0LL && total > self.cacheBytes ? total - self.cacheBytes : 0LL;
-        if (now && self.cacheBytes <= 0LL) { excess = total; }
-        if (lacking > excess) { excess = lacking; }
+        if (!now && !floorShort && (self.cacheBytes <= 0LL || self.fetched == 0LL)) { return "nothing to do"; }  // the walk is only worth it when something may have to go
+        self.fetched = 0LL;
+        bool needAll = self.cacheBytes > 0LL || now;
         int given = 0;
         long long bytes = 0LL;
+        Vector<string> kept = [];
+        long long total = 0LL;
+        for (int index = 0; index < homes.length; index++) {
+            long long need = lacking.get(index);
+            if (!needAll && need == 0LL) { continue; }
+            long long freed = 0LL;
+            for candidate in self.store.evictableIn(homes.get(index)) {
+                Vector<string> parts = Strings.split(candidate, "/");
+                string id = parts.get(2);
+                string path = self.store.filePath(id);
+                if (path.isEmpty() || self.pinned(self.store.logical(path))) { continue; }
+                long long size = parts.get(1).toLong();
+                if (freed < need) {
+                    StoreFile? file = self.store.file(id, true);
+                    if (file != null && file.evict()) {
+                        given++;
+                        bytes += size;
+                        freed += size;
+                        continue;
+                    }
+                }
+                kept.push(candidate);
+                total += size;
+            }
+        }
+        kept.sort();
+        long long excess = self.cacheBytes > 0LL && total > self.cacheBytes ? total - self.cacheBytes : 0LL;
+        if (now && self.cacheBytes <= 0LL) { excess = total; }
+        long long extra = 0LL;
         for candidate in kept {
-            if (bytes >= excess) { break; }
+            if (extra >= excess) { break; }
             Vector<string> parts = Strings.split(candidate, "/");
             StoreFile? file = self.store.file(parts.get(2), true);
             if (file != null && file.evict()) {
                 given++;
-                bytes += parts.get(1).toLong();
+                long long size = parts.get(1).toLong();
+                bytes += size;
+                extra += size;
             }
         }
         if (given > 0) { Console.error(f"drive: gave back {given} files, {bytes} bytes"); }

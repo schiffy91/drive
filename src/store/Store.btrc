@@ -686,15 +686,13 @@ class Store {
         self.repaired = 0;
         self.checked = 0;
         self.verifyBelow(self.tree());
-        Vector<string> homes = [self.root];
         for (int index = 0; index < self.volumes.locations.length; index++) {
             if (!self.attached.get(index)) { continue; }
             self.verifyBelow(self.volumes.shown(index));
-            homes.push(self.volumes.locations.get(index));
         }
         int orphans = 0;
         self.files = 0;
-        for home in homes {
+        for home in self.attachedHomes() {
             for bucket in FileSystem.listDir(home + "/ids") {
                 for id in FileSystem.listDir(f"{home}/ids/{bucket}") {
                     StoreFile? named = StoreFile.open(f"{home}/ids/{bucket}/{id}");
@@ -752,16 +750,35 @@ class Store {
         return "added";
     }
 
-    // Every downloaded file that could be given back: "when last opened/bytes on disk/id", oldest first.
-    public Vector<string> evictable() {
+    // The main store and every placed volume that is currently attached.
+    public Vector<string> attachedHomes() {
+        Vector<string> homes = [self.root];
+        for (int index = 0; index < self.volumes.locations.length; index++) {
+            if (self.attached.get(index)) { homes.push(self.volumes.locations.get(index)); }
+        }
+        return homes;
+    }
+
+    // Every downloaded file in one store home that could be given back: "when last opened/bytes on disk/id", oldest first.
+    public Vector<string> evictableIn(string home) {
         Vector<string> result = [];
-        for bucket in FileSystem.listDir(self.root + "/ids") {
-            for id in FileSystem.listDir(f"{self.root}/ids/{bucket}") {
-                StoreFile? held = StoreFile.open(f"{self.root}/ids/{bucket}/{id}");
+        for bucket in FileSystem.listDir(home + "/ids") {
+            for id in FileSystem.listDir(f"{home}/ids/{bucket}") {
+                StoreFile? held = StoreFile.open(f"{home}/ids/{bucket}/{id}");
                 if (held == null || held.firstPresent(0LL) >= held.size()) { continue; }  // nothing of it is here
                 bool clean = held.attribute("state") == "cloud" || held.attribute("synced") == held.shape();
                 if (clean && held.size() > 0LL) { result.push(f"{1000000000000LL + held.accessed()}/{held.blocks() * 512LL}/{id}"); }
             }
+        }
+        result.sort();
+        return result;
+    }
+
+    // Every downloaded file on the main store and attached volumes that could be given back, oldest first.
+    public Vector<string> evictable() {
+        Vector<string> result = [];
+        for home in self.attachedHomes() {
+            for entry in self.evictableIn(home) { result.push(entry); }
         }
         result.sort();
         return result;
