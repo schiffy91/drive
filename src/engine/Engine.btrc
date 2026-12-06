@@ -602,11 +602,16 @@ class Engine {
 
     private string doorSays(bool open) { return !open ? "absent" : self.doorSpeaks == self.speaks ? "connected" : "of another version"; }
 
+    private bool diskFull() { return self.storeFull || (self.cramped && self.wanted.length > 0); }
+
     // What `status` says, one fact to a line, for the tray and the status window to read.
     private string progress(bool door) {
         Vector<string> lines = [];
         lines.push(f"engine {Platform.pid()}");
         lines.push(f"online {self.online ? "yes" : "no"}");
+        if (self.refused()) { lines.push("signin refused"); }
+        if (self.uploader.driveFull()) { lines.push("drive full"); }
+        if (self.diskFull()) { lines.push("disk full"); }
         lines.push(f"door {self.doorSays(door)}");
         lines.push(f"paused {self.paused ? "yes" : "no"}");
         lines.push(f"behind {self.behind ? "yes" : "no"}");

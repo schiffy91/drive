@@ -79,6 +79,9 @@ class DriveProgress {
     public bool running = false;  // the engine that wrote this is alive
     public bool starting = false;  // it is still reading what is on this machine
     public bool online = false;
+    public bool signInRefused = false;
+    public bool driveFull = false;
+    public bool diskFull = false;
     public bool door = false;
     public bool paused = false;
     public bool behind = false;  // more changes from the Drive are still to be read
@@ -106,6 +109,9 @@ class DriveProgress {
             if (name == "engine") { progress.running = FileSystem.isDir(f"/proc/{value}"); }
             else if (name == "starting") { progress.starting = value == "yes"; }
             else if (name == "online") { progress.online = value == "yes"; }
+            else if (name == "signin") { progress.signInRefused = value == "refused"; }
+            else if (name == "drive") { progress.driveFull = value == "full"; }
+            else if (name == "disk") { progress.diskFull = value == "full"; }
             else if (name == "door") { progress.door = value == "connected"; }
             else if (name == "paused") { progress.paused = value == "yes"; }
             else if (name == "behind") { progress.behind = value == "yes"; }
@@ -137,8 +143,9 @@ class DriveProgress {
     public string state() {
         if (!self.running) { return "stopped"; }
         if (self.starting) { return "syncing"; }
+        if (self.signInRefused) { return "attention"; }
         if (!self.online) { return "offline"; }
-        if (self.held || !self.missing.isEmpty()) { return "attention"; }
+        if (self.held || self.diskFull || self.driveFull || !self.missing.isEmpty()) { return "attention"; }
         if (self.files > 0 && self.paused) { return "paused"; }
         if (self.files > 0 || self.sending > 0 || self.behind) { return "syncing"; }
         return "synced";
@@ -165,7 +172,13 @@ class DriveProgress {
         if (state == "offline") { return "Offline"; }
         if (state == "paused") { return "Paused"; }
         if (state == "synced") { return "Up to date"; }
-        if (state == "attention") { return self.held ? "Deletions are waiting for a yes" : f"Waiting for {self.missing}"; }
+        if (state == "attention") {
+            if (self.signInRefused) { return "Sign-in refused"; }
+            if (self.held) { return "Deletions are waiting for a yes"; }
+            if (self.diskFull) { return "No room on the disk"; }
+            if (self.driveFull) { return "The Drive is full"; }
+            return f"Waiting for {self.missing}";
+        }
         if (self.starting) { return "Starting"; }
         int percent = self.percent();
         return percent < 0 ? "Syncing" : f"Syncing, {percent}%";
@@ -175,8 +188,13 @@ class DriveProgress {
         string state = self.state();
         if (state == "stopped") { return "The Drive client's engine does not answer."; }
         if (state == "offline") { return "Changes are sent and fetched when the Drive can be reached again."; }
-        if (state == "attention" && self.held) { return "Many files were deleted at once. `drive resume` lets the deletions through."; }
-        if (state == "attention") { return "Its files are on a volume that is not attached; changes to it are held until it is back."; }
+        if (state == "attention") {
+            if (self.signInRefused) { return "The Drive no longer accepts this sign-in. Run `drive auth` to sign in again."; }
+            if (self.held) { return "Many files were deleted at once. `drive resume` lets the deletions through."; }
+            if (self.diskFull) { return "This disk has no room left; syncing waits until room is made."; }
+            if (self.driveFull) { return "Google Drive has no room for what is waiting to be sent."; }
+            return "Its files are on a volume that is not attached; changes to it are held until it is back.";
+        }
         if (self.starting) { return "Reading what is already on this computer."; }
         Vector<string> parts = [];
         if (self.files > 0 && self.total > 0LL) { parts.push(f"{DriveSize.words(self.arrived)} of {DriveSize.words(self.total)}"); }

@@ -45,11 +45,12 @@ class TrayScenario {
         self.drive.put(self.drive.folder("root", "Other"), "note.txt", "note");
         string archive = self.drive.folder("root", "Archive");
         for (int number = 1; number <= 5; number++) { self.drive.put(archive, f"old{number}.txt", "note"); }
-        self.machine.succeed(f"install -d -o fixture {self.drive.store} {self.drive.runtime} && chown fixture /var/lib/drive-test/credentials.json");
+        self.machine.succeed(f"mkdir -p {self.drive.store} && truncate -s 32M /var/lib/store.img && mkfs.ext4 -q -m 0 /var/lib/store.img && mount -o loop /var/lib/store.img {self.drive.store}");  // a disk of the store's own, small enough to fill
+        self.machine.succeed(f"install -d -o fixture {self.drive.store} {self.drive.runtime} && chown fixture {self.drive.store} /var/lib/drive-test/credentials.json");
         string as = f"--uid=fixture --setenv=DRIVE_RUNTIME={self.drive.runtime} -p AmbientCapabilities=CAP_SYS_ADMIN";
         self.machine.succeed(f"systemd-run --unit drive-door --collect {as} drive door --store {self.drive.store} --mount {self.drive.mount} --runtime {self.drive.runtime} --allow-others");
         self.machine.waitUntil(f"mountpoint -q {self.drive.mount}");
-        self.machine.succeed(f"systemd-run --unit drive-engine --collect {as} drive engine --store {self.drive.store} --runtime {self.drive.runtime} --credentials /var/lib/drive-test/credentials.json --api {self.drive.fake} --chunk 65536 --follow 1 --several 1");  // one file at a time, so the measure can be read part-way
+        self.machine.succeed(f"systemd-run --unit drive-engine --collect {as} drive engine --store {self.drive.store} --runtime {self.drive.runtime} --credentials /var/lib/drive-test/credentials.json --api {self.drive.fake} --chunk 65536 --follow 1 --quiet 1 --full-wait 3 --several 1");  // one file at a time, so the measure can be read part-way
         self.drive.connected();
         self.machine.waitUntil(f"test -e {self.drive.mount}/Kept/film4.bin && test -S /run/user/1000/wayland-0 && su - fixture -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user show-environment' | grep -q WAYLAND_DISPLAY");
         string environment = f"--setenv=DRIVE_RUNTIME={self.drive.runtime} --setenv=DRIVE_MOUNT={self.drive.mount}";  // as the module's unit has them; the session itself knows neither
@@ -134,6 +135,40 @@ class TrayScenario {
         screen.waitForText("The deletions went through", self.lab.artifact("status-through.ppm"), 90);
         self.machine.waitUntil(f"! test -e {self.drive.mount}/Archive", 30);
         Check.that(true, "after the yes the folder is gone here too");
+        self.machine.sendKey("esc");
+        self.machine.waitUntil("! pgrep -x .drive-status-w && ! pgrep -x drive-status", 30);
+
+        print("A full Drive asks for attention in the tray and the status window");
+        self.drive.control("quota?bytes=1");
+        self.machine.succeed(self.session(f"echo full > {self.drive.mount}/Other/full.txt"));
+        self.shows("attention", "The Drive is full", "a full Drive shows the attention mark and says why");
+        self.machine.succeed(self.session(f"busctl --user call {self.item()} /StatusNotifierItem org.kde.StatusNotifierItem Activate ii 0 0"));
+        screen.waitForText("The Drive is full", self.lab.artifact("status-drive-full.ppm"), 120);
+        screen.waitForText("Google Drive has no room", self.lab.artifact("status-drive-full.ppm"), 30);
+        Check.that(true, "the status window says the Drive is full");
+        self.drive.control("quota?bytes=-1");
+        self.shows("synced", "Up to date", "once the Drive has room again it returns to up to date");
+        screen.waitForText("Up to date", self.lab.artifact("status-drive-recovered.ppm"), 60);
+
+        print("A full disk asks for attention in the tray and the status window");
+        self.machine.succeed(f"dd if=/dev/zero of={self.drive.store}/filler bs=4096 2>/dev/null || true; dd if=/dev/zero of={self.drive.store}/filler2 bs=512 2>/dev/null || true");
+        self.shows("attention", "No room on the disk", "a full disk shows the attention mark and says why");
+        screen.waitForText("No room on the disk", self.lab.artifact("status-disk-full.ppm"), 60);
+        screen.waitForText("no room left", self.lab.artifact("status-disk-full.ppm"), 30);
+        Check.that(true, "the status window says there is no room on the disk");
+        self.machine.succeed(f"rm -f {self.drive.store}/filler {self.drive.store}/filler2");
+        self.shows("synced", "Up to date", "once room is freed it returns to up to date");
+        screen.waitForText("Up to date", self.lab.artifact("status-disk-recovered.ppm"), 60);
+
+        print("A refused sign-in asks for attention and names drive auth");
+        self.drive.control("revoke?accept=signed-in-again");
+        self.shows("attention", "Sign-in refused", "a refused sign-in shows the attention mark and says why");
+        self.shows("attention", "drive auth", "and the tooltip says drive auth brings it back");
+        screen.waitForText("Sign-in refused", self.lab.artifact("status-refused.ppm"), 60);
+        screen.waitForText("drive auth", self.lab.artifact("status-refused.ppm"), 30);
+        Check.that(true, "the status window says the sign-in was refused and names drive auth");
+        self.drive.control("revoke?accept=refresh-ok");
+        self.shows("synced", "Up to date", "once the sign-in is accepted again it returns to up to date");
         self.machine.sendKey("esc");
         self.machine.waitUntil("! pgrep -x .drive-status-w && ! pgrep -x drive-status", 30);
 

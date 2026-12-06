@@ -295,7 +295,7 @@ class Drive {
             return;
         }
         DriveProgress last = DriveProgress.read(Drive.runtime(options));
-        Console.log(f"busy with one transfer; before it: {last.online ? "online" : "offline"}, door {last.door ? "connected" : "absent"}, {last.folders} folders, {last.asking} waiting, {last.sending} changes to send, {last.files} to download{last.held ? ", deletions held" : ""}");
+        Console.log(f"busy with one transfer; before it: {last.online ? "online" : last.signInRefused ? "sign-in refused" : "offline"}, door {last.door ? "connected" : "absent"}, {last.folders} folders, {last.asking} waiting, {last.sending} changes to send{last.driveFull ? " (the Drive is full)" : ""}, {last.files} to download{last.diskFull ? " (no room on the disk)" : ""}{last.held ? ", deletions held" : ""}");
     }
 
     // How much each kept folder holds, by walking it; `--save` leaves the numbers where the status window reads them.
