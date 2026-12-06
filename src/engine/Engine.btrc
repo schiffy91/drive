@@ -527,7 +527,7 @@ class Engine {
         if (words.length == 1 && words.get(0) == "progress") { return self.progress(door != null && door.isOpen()); }
         if (words.length == 1 && words.get(0) == "status") {
             Vector<string> missing = self.store.missing();
-            return f"{self.online ? "online" : self.refused() ? "sign-in refused" : "offline"}, door {self.doorSays(door != null && door.isOpen())}, {self.store.folderCount()} folders, {self.held.length} waiting, {self.uploader.waiting()} changes to send{self.uploader.driveFull() ? " (the Drive is full)" : ""}{self.behind ? " (catching up with the Drive)" : ""}, {self.wanted.length} to download{self.paused ? " (paused)" : ""}{self.cramped && self.wanted.length > 0 ? " (no room on the disk)" : ""}{self.uploader.braked || self.mirror.braked ? ", deletions held" : ""}{missing.length > 0 ? ", waiting for the volume of " + Strings.join(missing, ", ") : ""}\n";
+            return f"{self.online ? "online" : self.refused() ? "sign-in refused" : "offline"}, door {self.doorSays(door != null && door.isOpen())}, {self.store.folderCount()} folders, {self.held.length} waiting, {self.uploader.waiting()} changes to send{self.uploader.driveFull() ? " (the Drive is full)" : ""}{self.behind ? " (catching up with the Drive)" : ""}, {self.wanted.length} to download{self.paused ? " (paused)" : ""}{self.cramped && self.wanted.length > 0 ? " (no room on the disk)" : ""}{self.uploader.refusedSummary()}{self.uploader.braked || self.mirror.braked ? ", deletions held" : ""}{missing.length > 0 ? ", waiting for the volume of " + Strings.join(missing, ", ") : ""}\n";
         }
         return "unknown command\n";
     }

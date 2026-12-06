@@ -217,6 +217,35 @@ class RefusalScenario {
         self.waitsFor("^online.* 0 changes to send");
     }
 
+    private void refusedUpload() {
+        print("An upload the Drive refuses outright waits instead of asking every second, and holds up nothing else");
+        self.drive.control("refuse?on=upload&target=bad.txt&status=400");
+        self.machine.succeed(f"echo 'refused' > {self.mount}/bad.txt");
+        self.machine.waitUntil("journalctl -u drive-engine.service --no-pager | grep -q 'uploading bad.txt: The fake refused this request (HTTP 400)'");
+        self.waitsFor("^online.* 1 upload refused (bad.txt: The fake refused this request (HTTP 400))");
+        self.requests();
+        self.machine.succeed(f"echo 'fine' > {self.mount}/good.txt");
+        self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py good.txt | grep -q ' False$'");
+        Check.that(self.drive.onDrive("good.txt", self.drive.sha(f"{self.mount}/good.txt")), "another file uploads without being held up by the refused one");
+        self.machine.succeed("sleep 6");
+        int tries = self.times(self.requests(), "POST /upload/drive/v3/files");
+        Check.that(tries <= 1, f"the refused upload is not retried every second while it pauses ({tries} upload opens including good.txt)");
+        self.machine.succeed("sleep 6");  // past the first 10s pause: retried once, and the pause doubles to 20s
+        self.requests();
+        self.machine.succeed("sleep 8");
+        int laterTries = self.times(self.requests(), "POST /upload/drive/v3/files");
+        Check.that(laterTries == 0, f"the pause grew after the second refusal ({laterTries} tries in eight seconds)");
+        Check.equal(self.logged("uploading bad.txt: The fake refused this request"), "1", "the refusal is said once in the log");
+        Check.equal(self.drive.remote("bad.txt"), "", "the refused file is not on the Drive");
+
+        print("When the file changes here after the refusal clears, it uploads cleanly");
+        self.drive.control("refuse?count=0");
+        self.machine.succeed(f"echo 'fixed' > {self.mount}/bad.txt");
+        self.waitsFor("^online.* 0 changes to send");
+        Check.that(self.drive.onDrive("bad.txt", self.drive.sha(f"{self.mount}/bad.txt")), "the changed file arrives on the Drive");
+        Check.that(!self.status().contains("refused"), "and the status no longer speaks of a refusal");
+    }
+
     public void check() {
         self.prepare();
         self.diskFull();
@@ -224,6 +253,7 @@ class RefusalScenario {
         self.signedOut();
         self.busyDrive();
         self.doubted();
+        self.refusedUpload();
     }
 }
 

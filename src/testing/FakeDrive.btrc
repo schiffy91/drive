@@ -49,6 +49,12 @@ class FakeDrive {
     private int retryAfter = 0;
     private long long quota = -1LL;  // how many bytes the account holds in all; -1: as many as are sent
     private string refresh = "refresh-ok";  // the one sign-in the token endpoint takes; empty: none
+    private string refuseOn = "";  // "upload" or "download"
+    private string refuseTarget = "";  // file name or id; empty matches any
+    private int refuseStatus = 400;
+    private string refuseReason = "badRequest";
+    private string refuseMessage = "The fake refused this request";
+    private int refuseCount = 0;  // < 0: until cleared; > 0: that many times
 
     public FakeDrive(int port, bool reachable = false) {
         self.server = HTTPServer(port);
@@ -217,7 +223,16 @@ class FakeDrive {
         return HTTPResponse.json(body.stringify());
     }
 
+    private HTTPResponse? maybeRefuse(string kind, string name, string id) {
+        if (self.refuseOn != kind || self.refuseCount == 0) { return null; }
+        if (!self.refuseTarget.isEmpty() && self.refuseTarget != name && self.refuseTarget != id) { return null; }
+        if (self.refuseCount > 0) { self.refuseCount--; }
+        return self.refuse(self.refuseStatus, self.refuseReason, self.refuseMessage);
+    }
+
     private HTTPResponse content(HTTPRequest request, FakeEntry entry) {
+        HTTPResponse? refused = self.maybeRefuse("download", entry.file.name, entry.file.id);
+        if (refused != null) { return refused; }
         if (self.stallOn == "download") {
             self.stallOn = "";
             Timer.sleepMillis(self.stallSeconds * 1000);
@@ -275,10 +290,15 @@ class FakeDrive {
     }
 
     private HTTPResponse openUpload(HTTPRequest request, string id) {
-        if (!id.isEmpty() && self.entry(id) == null) { return self.missing(); }
+        FakeEntry? existing = id.isEmpty() ? null : self.entry(id);
+        if (!id.isEmpty() && existing == null) { return self.missing(); }
+        JSONValue metadata = JSONValue.parse(request.body);
+        string name = metadata.get("name").isString() ? metadata.get("name").asString() : existing == null ? "" : existing.file.name;
+        HTTPResponse? refused = self.maybeRefuse("upload", name, id);
+        if (refused != null) { return refused; }
         FakeUpload upload = FakeUpload();
         upload.id = id;
-        upload.metadata = JSONValue.parse(request.body);
+        upload.metadata = metadata;
         string session = f"s{self.nextId}";
         self.nextId++;
         self.uploads.put(session, upload);
@@ -381,6 +401,13 @@ class FakeDrive {
             self.tokens.clear();
         } else if (action == "quota") {
             self.quota = query.getOrDefault("bytes", "-1").toLong();
+        } else if (action == "refuse") {
+            self.refuseOn = query.getOrDefault("on", "");
+            self.refuseTarget = query.getOrDefault("target", "");
+            self.refuseStatus = query.getOrDefault("status", "400").toInt();
+            self.refuseReason = query.getOrDefault("reason", self.refuseStatus == 403 ? "forbidden" : "badRequest");
+            self.refuseMessage = query.getOrDefault("message", "The fake refused this request");
+            self.refuseCount = query.getOrDefault("count", "-1").toInt();
         } else if (action == "short") {
             self.shortBytes = query.getOrDefault("bytes", "0").toInt();
         } else if (action == "stall") {

@@ -9,6 +9,19 @@ import ../store/StoreFile.btrc;
 import ../status/Held.btrc;
 import ./Planner.btrc;
 
+class UploadRefusal {  // a path the Drive refused outright: waits out a growing pause, or tries again if it changes here
+    public string reason;
+    public string shape;
+    public int attempts = 1;
+    public long long until;  // monotonic milliseconds
+
+    public UploadRefusal(string reason, string shape, long long until) {
+        self.reason = reason;
+        self.shape = shape;
+        self.until = until;
+    }
+}
+
 // Sends what changed here to the Drive. The door writes each change to the journal before it happens; this reads
 // the journal, waits until a file has been quiet for a moment, and does what the planner says.
 class Uploader {
@@ -35,6 +48,8 @@ class Uploader {
     public bool braked = false;
     public int fullSeconds = 300;  // how long nothing is uploaded after the Drive says it is full
     private long long fullUntil = 0LL;
+    public int refusalSeconds = 10;  // initial pause before retrying a path the Drive refused outright; doubles each time
+    private Map<string, UploadRefusal> refused = {};  // paths the Drive refused outright
     public int uploaded = 0;
     public int conflicts = 0;
     public int trashed = 0;
@@ -166,12 +181,25 @@ class Uploader {
         return result;
     }
 
+    private void renameRefused(string from, string to) {
+        for path in self.refused.keys() {
+            if (path != from && !path.startsWith(from + "/")) { continue; }
+            UploadRefusal kept = self.refused.get(path);
+            self.refused.remove(path);
+            string next = path == from ? to : to + path.substring(from.length, path.length - from.length);
+            self.refused.put(next, kept);
+        }
+    }
+
     // The store renames entries (a change from the Drive, or two entries of one name): follow them.
     private void follow() {
         if (self.store.renamedFrom.length == 0) { return; }
         for (int index = 0; index < self.store.renamedFrom.length; index++) {
-            self.paths = self.renamed(self.paths, self.store.renamedFrom.get(index), self.store.renamedTo.get(index));
-            self.later = self.renamed(self.later, self.store.renamedFrom.get(index), self.store.renamedTo.get(index));
+            string from = self.store.renamedFrom.get(index);
+            string to = self.store.renamedTo.get(index);
+            self.paths = self.renamed(self.paths, from, to);
+            self.later = self.renamed(self.later, from, to);
+            self.renameRefused(from, to);
         }
         self.store.renamedFrom.clear();
         self.store.renamedTo.clear();
@@ -209,12 +237,51 @@ class Uploader {
 
     public bool offline = false;  // the last attempt could not reach the Drive
 
-    private bool fails(string what) {
+    private bool fails(string what, string path = "", string shape = "") {
         DriveError? failure = self.api.failure;
-        if (failure != null && !failure.transient()) { Console.error(f"drive: {what}: {failure.describe()}"); }
-        else { self.offline = true; }
-        if (failure != null && failure.kind == DRIVE_FULL) { self.fullUntil = MonotonicClock.milliseconds() + (long long)self.fullSeconds * 1000LL; }
+        if (failure == null || failure.transient() || failure.kind == DRIVE_UNAUTHORIZED) {
+            self.offline = true;
+            return false;
+        }
+        if (failure.kind == DRIVE_FULL) {
+            if (!self.driveFull()) { Console.error(f"drive: {what}: {failure.describe()}"); }
+            self.fullUntil = MonotonicClock.milliseconds() + (long long)self.fullSeconds * 1000LL;
+            return false;
+        }
+        string reason = failure.describe();
+        if (path.isEmpty()) {
+            Console.error(f"drive: {what}: {reason}");
+            return false;
+        }
+        long long now = MonotonicClock.milliseconds();
+        if (self.refused.has(path)) {
+            UploadRefusal previous = self.refused.get(path);
+            if (previous.reason != reason) { Console.error(f"drive: {what}: {reason}"); }
+            previous.reason = reason;
+            previous.shape = shape;
+            int shift = previous.attempts < 9 ? previous.attempts : 9;
+            long long pause = (long long)self.refusalSeconds * 1000LL << shift;
+            if (pause > 3600000LL) { pause = 3600000LL; }
+            previous.attempts++;
+            previous.until = now + pause;
+        } else {
+            Console.error(f"drive: {what}: {reason}");
+            long long pause = (long long)self.refusalSeconds * 1000LL;
+            if (pause > 3600000LL) { pause = 3600000LL; }
+            self.refused.put(path, UploadRefusal(reason, shape, now + pause));
+        }
         return false;
+    }
+
+    public int refusedCount() { return self.refused.length; }
+
+    public string refusedSummary() {
+        if (self.refused.length == 0) { return ""; }
+        Vector<string> names = self.refused.keys().sorted();
+        string first = names.get(0);
+        string reason = self.refused.get(first).reason;
+        if (names.length == 1) { return f", 1 upload refused ({first}: {reason})"; }
+        return f", {names.length} uploads refused ({first}: {reason}, and {names.length - 1} more)";
     }
 
     // The Drive said it has no room. What is waiting stays here and no file is sent until the wait is over; asking
@@ -307,9 +374,10 @@ class Uploader {
         DriveFile? sent = self.api.sent(going);
         if (sent == null) {
             if (self.flightNew) { self.doubted.put(path, true); }
-            self.fails(f"uploading {path}");
+            self.fails(f"uploading {path}", path, self.flightBefore);
             return;
         }
+        self.refused.remove(path);
         string full = self.store.real(path);
         StoreFile? opened = FileSystem.isSymlink(full) || !FileSystem.exists(full) ? null : StoreFile.open(full);
         if (!self.flightNew) {
@@ -342,7 +410,7 @@ class Uploader {
         DriveSending? going = self.api.send(id, parent, name, content, held.modified());
         if (going == null) {
             if (id.isEmpty()) { self.doubted.put(path, true); }
-            return self.fails(f"uploading {path}");
+            return self.fails(f"uploading {path}", path, before);
         }
         self.flight = going;
         self.flightPath = path;
@@ -355,13 +423,29 @@ class Uploader {
     // Bring the Drive in line with one entry. True when there is nothing more to do for it.
     private bool sync(string path) {
         if (self.flight != null && self.flightPath == path) { return false; }  // on its way
-        if (self.local(path)) { return true; }
+        if (self.local(path)) {
+            self.refused.remove(path);
+            return true;
+        }
         if (self.store.unavailable(path)) { return false; }  // on a volume that is not here: it waits
         string full = self.store.real(path);
-        if (FileSystem.isSymlink(full) || !FileSystem.exists(full)) { return true; }
+        if (FileSystem.isSymlink(full) || !FileSystem.exists(full)) {
+            self.refused.remove(path);
+            return true;
+        }
         StoreFile? opened = StoreFile.open(full);
-        if (opened == null) { return true; }
+        if (opened == null) {
+            self.refused.remove(path);
+            return true;
+        }
         StoreFile held = opened;
+        bool folder = FileSystem.isDir(full);
+        if (self.refused.has(path)) {
+            UploadRefusal waiting = self.refused.get(path);
+            string shape = folder ? "" : held.shape();
+            if (shape != waiting.shape) { self.refused.remove(path); }  // changed here: try again at once
+            else if (MonotonicClock.milliseconds() < waiting.until) { return false; }
+        }
         string above = PathTools.dirname(path);
         if (above == ".") { above = ""; }
         string parentFull = self.store.real(above);
@@ -375,15 +459,15 @@ class Uploader {
         string name = local.replace("∕", "/");
         string id = held.attribute("id");
         if (self.flight != null && !id.isEmpty() && id == self.flightId) { return false; }  // renamed while its content is on its way
-        bool folder = FileSystem.isDir(full);
         if (id.isEmpty() && folder) {
             DriveFile? made = self.arrived(path, parent, name, held, true);
             if (made == null) { made = self.api.createFolder(parent, name); }
             if (made == null) {
                 self.doubted.put(path, true);
-                return self.fails(f"making the folder {path}");
+                return self.fails(f"making the folder {path}", path, "");
             }
             self.doubted.remove(path);
+            self.refused.remove(path);
             self.store.adopt(full, made, local);
             return true;
         }
@@ -394,6 +478,7 @@ class Uploader {
             DriveFile? sent = self.arrived(path, parent, name, held, false);
             if (sent == null) { return self.begin(path, "", parent, name, full, held); }
             self.doubted.remove(path);
+            self.refused.remove(path);
             self.store.adopt(full, sent, local);
             held.setAttribute("synced", before);  // a write during the upload shows as a change next time
             self.uploaded++;
@@ -408,7 +493,8 @@ class Uploader {
                 patch.removeParent = held.attribute("parent");
             }
             DriveFile? moved = self.api.update(id, patch);
-            if (moved == null) { return self.fails(f"moving {path}"); }
+            if (moved == null) { return self.fails(f"moving {path}", path, folder ? "" : held.shape()); }
+            self.refused.remove(path);
             string left = self.store.folderPath(held.attribute("parent"));
             held.setAttribute("parent", parent);
             held.setAttribute("name", name);
@@ -424,10 +510,13 @@ class Uploader {
                 return true;
             }
         }
-        if (folder || held.attribute("state") != "local" || held.attribute("synced") == held.shape()) { return true; }
+        if (folder || held.attribute("state") != "local" || held.attribute("synced") == held.shape()) {
+            self.refused.remove(path);
+            return true;
+        }
         if (self.driveFull()) { return false; }
         DriveFile? remote = self.api.file(id);
-        if (remote == null && !self.missing()) { return self.fails(f"looking at {path} on the Drive"); }
+        if (remote == null && !self.missing()) { return self.fails(f"looking at {path} on the Drive", path, held.shape()); }
         PlanSide theirs = remote == null || remote.trashed ? SIDE_DELETED : remote.revision == held.attribute("revision") ? SIDE_SAME : SIDE_CHANGED;
         PlanAction action = Planner.decide(SIDE_CHANGED, theirs);
         if (action == PLAN_KEEP_BOTH && self.overwriteConflicts) { action = PLAN_UPLOAD; }
@@ -436,6 +525,7 @@ class Uploader {
             return self.sync(path);
         }
         if (action == PLAN_KEEP_BOTH && remote != null) {
+            self.refused.remove(path);
             self.conflict(path, remote);
             return true;
         }
