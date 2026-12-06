@@ -128,6 +128,9 @@ class StoreFile {
         return lacking;
     }
 
+    // Put `length` bytes from `sourceOffset` in `source` at `targetOffset`.
+    public bool copyRange(long long targetOffset, StoreFile source, long long sourceOffset, long long length) { return driveCopyRange(self.descriptor, (long)targetOffset, source.handle(), (long)sourceOffset, (long)length) == 0; }
+
     // Put the first `length` bytes of the file `source` at `offset`.
     public bool fill(long long offset, StoreFile source, long long length) { return driveCopyInto(self.descriptor, (long)offset, source.handle(), (long)length) == 0; }
 

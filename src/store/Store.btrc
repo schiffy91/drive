@@ -70,10 +70,7 @@ class Store {
         else if (!Path.writeAll(staged, f"{count}\n") || !StorePaths.rename(staged, self.root + "/streak")) { StorePaths.remove(staged); }
     }
 
-    private string linkIn(string home, string id) {
-        string bucket = id.length >= 2 ? id.substring(id.length - 2, 2) : "__";
-        return f"{home}/ids/{bucket}/{id}";
-    }
+    private string linkIn(string home, string id) { return Volumes.idLink(home, id); }
 
     // A file's id name: in the store of the volume the file is on.
     private string linkPath(string id) {
@@ -282,12 +279,20 @@ class Store {
 
     public Vector<string> renamedFrom = [];  // tree-relative; what this store renamed, in order, for whoever holds paths
     public Vector<string> renamedTo = [];
+    public Vector<string> volumesMovedFrom = [];  // placed folders followed to new paths after remote rename/move
+    public Vector<string> volumesMovedTo = [];
 
     private bool rename(string from, string to) {
+        string fromLogical = self.logical(from);
+        string toLogical = self.logical(to);
         if (!StorePaths.rename(from, to)) { return false; }
         self.moved(from, to);
-        self.renamedFrom.push(self.logical(from));
-        self.renamedTo.push(self.logical(to));
+        if (self.volumes.followMove(fromLogical, toLogical)) {
+            self.volumesMovedFrom.push(fromLogical);
+            self.volumesMovedTo.push(toLogical);
+        }
+        self.renamedFrom.push(fromLogical);
+        self.renamedTo.push(toLogical);
         return true;
     }
 
@@ -498,10 +503,18 @@ class Store {
     public Vector<string> fresh = [];  // ids of files whose contents became wanted, for whoever keeps folders downloaded
     public Vector<string> thumbChanged = [];  // ids of files whose thumbnail metadata changed on the Drive
 
+    // Whether `id` is a placed folder or a folder above one.
+    public bool anchorsId(string id) {
+        if (!self.folders.has(id)) { return false; }
+        string logical = self.logical(self.folderPath(id));
+        return !logical.isEmpty() && self.volumes.anchors(logical);
+    }
+
     // Bring an entry the store has in line with what Drive now says of it.
     public void update(DriveFile file) {
         bool folder = self.folders.has(file.id);
-        string path = folder ? self.standing(self.folderPath(file.id)) : self.filePath(file.id);
+        string currentPath = folder ? self.folderPath(file.id) : self.filePath(file.id);
+        string path = folder ? self.standing(currentPath) : currentPath;
         if (path.isEmpty()) { return; }
         StoreFile? opened = folder ? StoreFile.open(path) : self.file(file.id, true);
         if (opened == null) { return; }
@@ -521,6 +534,15 @@ class Store {
                 string local = self.availableName(target, Store.localName(file.name) + (file.isDocument() ? ".gdoc" : ""));
                 if (!self.rename(path, f"{target}/{local}")) { throw f"Cannot move {path}"; }
                 held.setAttribute("local", local);
+                if (folder && currentPath != path) {  // keep the placed volume's own root attributes in sync with its stand-in
+                    StoreFile? shown = StoreFile.open(currentPath);
+                    if (shown != null) {
+                        shown.setAttribute("parent", file.parent);
+                        shown.setAttribute("name", file.name);
+                        shown.setAttribute("local", local);
+                        shown.setAttribute("version", f"{file.version}");
+                    }
+                }
                 self.settle(PathTools.dirname(path));
                 self.settle(target);
             }
@@ -561,12 +583,25 @@ class Store {
 
     public void scan() {
         self.readAhead();
+        self.volumes.loadFollowed();
         self.folders.clear();
         StoreFile? top = StoreFile.open(self.tree());
         string id = top == null ? "" : top.attribute("id");
         if (id.isEmpty()) { return; }
         self.folders.put(id, self.tree());
         self.scanBelow(self.tree());
+        // If a placed folder moved on another machine while no persisted mapping existed, discover its new stand-in by id.
+        for (int index = 0; index < self.volumes.paths.length; index++) {
+            if (self.volumes.declared(index)) { continue; }
+            StoreFile? shown = StoreFile.open(self.volumes.shown(index));
+            string shownId = shown == null ? "" : shown.attribute("id");
+            if (shownId.isEmpty() || !self.folders.has(shownId)) { continue; }
+            string foundLogical = self.logical(self.folders.get(shownId));
+            if (foundLogical.isEmpty()) { continue; }
+            self.volumes.paths.set(index, foundLogical);
+            self.volumes.saveFollowed();
+            self.folders.remove(shownId);
+        }
         for (int index = 0; index < self.attached.length; index++) { self.attached.set(index, false); }
         self.attend();
         self.files = 0;

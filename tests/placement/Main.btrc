@@ -71,6 +71,8 @@ class PlacementScenario {
         Check.that(!self.status().contains("waiting for the volume"), "and the engine is no longer waiting");
 
         print("Changes there travel like anywhere else");
+        string cIdBefore = self.drive.id("Other/c.bin");
+        self.drive.control("log?clear=1");
         self.machine.succeed(f"echo made > {self.mount}/Games/Library/Sub/new.txt && rm {self.mount}/Games/Library/a.bin && mv {self.mount}/Other/c.bin {self.mount}/Games/Library/c.bin");
         self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py new.txt | grep -q ' False$' && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
         string sub = self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree/Sub").trim();
@@ -78,7 +80,10 @@ class PlacementScenario {
         Check.that(self.trashedOnDrive("a.bin"), "a delete is a trash on the Drive");
         Check.equal(self.machine.succeed("ls /sd/drive/trash | wc -l").trim(), "1", "and the file is kept in the volume's own trash");
         string library = self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree").trim();
-        Check.that(self.drive.remote("c.bin").contains(f" {library} ") && self.drive.remote("c.bin").contains(f" {self.drive.sha(self.drive.source + "/c")} False"), "a file moved in from the main disk ends up in the folder on the Drive");
+        Check.equal(self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree/c.bin").trim(), cIdBefore, "a file moved into a placed folder keeps its Drive id");
+        Check.that(self.drive.remote("c.bin").startsWith(f"{cIdBefore} {library} ") && self.drive.remote("c.bin").contains(f" {self.drive.sha(self.drive.source + "/c")} False") && !self.trashedOnDrive("c.bin"), "a file moved in from the main disk reaches the Drive as a rename, not a new upload and trash");
+        string moveLog = self.drive.control("log?clear=1");
+        Check.that(moveLog.contains(f"PATCH /drive/v3/files/{cIdBefore}") && !moveLog.contains(f"PATCH /upload/drive/v3/files/{cIdBefore}"), f"moving across the placement boundary sends PATCH metadata only, zero upload: {moveLog}");
         Check.that(self.machine.fail(f"mv {self.mount}/Games/Library {self.mount}/Games/Elsewhere 2>&1").contains("busy"), "the placed folder itself stays where it is declared");
     }
 
@@ -171,6 +176,128 @@ class PlacementScenario {
         Check.equal(self.stateOnVolume("v4.bin"), "local", "the file on the detached volume was not touched");
     }
 
+    private void crossBoundaryMoves() {
+        print("Files and folders moved across a placed boundary keep their Drive ids with zero uploads");
+        string otherId = self.drive.id("Other");
+        string libraryId = self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree").trim();
+        string packId = self.drive.folder(otherId, "Pack");
+        self.drive.put(packId, "inside.bin", "a");
+        self.drive.put(otherId, "cloud-move.bin", "b");
+        self.machine.waitUntil(f"test -e {self.mount}/Other/Pack/inside.bin && test -e {self.mount}/Other/cloud-move.bin");
+        self.machine.succeed(f"cat {self.mount}/Other/Pack/inside.bin > /dev/null");  // downloaded before moving folder in
+        string insideId = self.drive.id("Other/Pack/inside.bin");
+        string cloudId = self.drive.id("Other/cloud-move.bin");
+        string v4Id = self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree/v4.bin").trim();
+        string v4Sha = self.drive.sha(self.drive.source + "/v4");
+
+        // Move a local file OUT of the placed folder, a folder (with child) INTO it, and a cloud file INTO it.
+        self.drive.control("log?clear=1");
+        self.machine.succeed(f"mv {self.mount}/Games/Library/v4.bin {self.mount}/Other/v4.bin && mv {self.mount}/Other/Pack {self.mount}/Games/Library/Pack && mv {self.mount}/Other/cloud-move.bin {self.mount}/Games/Library/cloud-move.bin");
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        // Verify Drive ids preserved, bytes copied cleanly across volumes, and zero uploads occurred.
+        Check.equal(self.drive.id("Other/v4.bin"), v4Id, "a file moved out of a placed folder keeps its Drive id");
+        Check.that(self.drive.remote("v4.bin").startsWith(f"{v4Id} {otherId} ") && self.drive.remote("v4.bin").contains(f" {v4Sha} False"), "and reaches the Drive as a rename into Other");
+        self.machine.succeed(f"cmp {self.mount}/Other/v4.bin {self.drive.source}/v4 && test ! -e /sd/drive/tree/v4.bin");
+        Check.equal(self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree/Pack").trim(), packId, "a folder moved into a placed folder keeps its Drive id");
+        Check.equal(self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree/Pack/inside.bin").trim(), insideId, "files inside the moved folder keep their Drive ids");
+        Check.that(self.drive.remote("Pack").startsWith(f"{packId} {libraryId} "), "the folder reaches the Drive as a rename");
+        self.machine.succeed(f"cmp {self.mount}/Games/Library/Pack/inside.bin {self.drive.source}/a");
+        Check.equal(self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree/cloud-move.bin").trim(), cloudId, "a cloud placeholder moved in keeps its Drive id");
+        Check.equal(self.stateOnVolume("cloud-move.bin") + self.blocksOnVolume("cloud-move.bin"), "cloud0", "moving a cloud placeholder keeps it sparse without downloading");
+        Check.that(self.drive.remote("cloud-move.bin").startsWith(f"{cloudId} {libraryId} "), "and reaches the Drive as a rename");
+        string log = self.drive.control("log?clear=1");
+        Check.that(log.contains(f"PATCH /drive/v3/files/{v4Id}") && log.contains(f"PATCH /drive/v3/files/{packId}") && log.contains(f"PATCH /drive/v3/files/{cloudId}") && !log.contains("/upload/"), f"all three cross-boundary moves sent PATCH metadata only with zero uploads: {log}");
+
+        // Move folder back OUT of the placed folder too.
+        self.machine.succeed(f"mv {self.mount}/Games/Library/Pack {self.mount}/Other/Pack");
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        Check.equal(self.drive.id("Other/Pack"), packId, "moving the folder back out preserves its Drive id");
+        Check.that(self.drive.remote("Pack").startsWith(f"{packId} {otherId} "), "and renames it back on the Drive");
+        self.machine.succeed(f"cmp {self.mount}/Other/Pack/inside.bin {self.drive.source}/a && ! test -e /sd/drive/tree/Pack");
+
+        print("A cross-volume move cut off half-way leaves the file whole on one side and never on neither");
+        // Case 1: engine killed during cross-volume move; move completes atomically and Drive gets a rename when engine returns.
+        self.drive.stop("drive-engine");
+        self.machine.succeed(f"mv {self.mount}/Other/v4.bin {self.mount}/Games/Library/v4.bin");
+        self.machine.succeed(f"cmp /sd/drive/tree/v4.bin {self.drive.source}/v4 && ! test -e {self.drive.store}/tree/Other/v4.bin");
+        self.drive.control("log?clear=1");
+        self.drive.startEngine("--quiet 1 --budget-files 0 --delete-limit 0 --pin Games/Library/Sub --place Games/Library=/sd/drive");
+        self.drive.connected();
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        Check.that(self.drive.remote("v4.bin").startsWith(f"{v4Id} {libraryId} "), "move made while engine was dead reaches Drive as a rename");
+        Check.that(!self.drive.control("log?clear=1").contains("/upload/"), "with zero bytes uploaded");
+
+        // Case 2: target volume fills up mid-copy; staged copy is discarded and source stays completely whole.
+        self.machine.succeed(f"head -c 25000000 /dev/urandom > {self.mount}/Other/huge.bin");
+        self.machine.waitUntil(f"test -n \"$(getfattr --absolute-names -n user.drive.id --only-values {self.drive.store}/tree/Other/huge.bin 2>/dev/null)\" && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'", 60);
+        string hugeSha = self.drive.sha(f"{self.mount}/Other/huge.bin");
+        string hugeId = self.drive.id("Other/huge.bin");
+        self.machine.succeed("fallocate -l $(( $(df --output=avail -B1 /sd | tail -1) - 8000000 )) /sd/tight");
+        self.machine.fail(f"mv {self.mount}/Other/huge.bin {self.mount}/Games/Library/huge.bin 2>&1");
+        Check.equal(self.drive.sha(f"{self.mount}/Other/huge.bin"), hugeSha, "after an out-of-space cross-volume move failure the source file is completely intact");
+        Check.equal(self.drive.id("Other/huge.bin"), hugeId, "and keeps its Drive id");
+        Check.that(self.machine.succeed("test ! -e /sd/drive/tree/huge.bin && (ls /sd/drive/tmp/move-* 2>/dev/null || true) | wc -l").trim() == "0", "and no partial file or staged temp file is left behind on the volume");
+        self.machine.succeed("rm -f /sd/tight");
+
+        // Case 3: door killed mid-copy of a 40 MiB file across volumes; file remains whole on one side, never on neither.
+        self.machine.succeed(f"head -c 40000000 /dev/urandom > {self.mount}/Other/cutmove.bin");
+        self.machine.waitUntil(f"test -n \"$(getfattr --absolute-names -n user.drive.id --only-values {self.drive.store}/tree/Other/cutmove.bin 2>/dev/null)\" && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'", 60);
+        string cutSha = self.drive.sha(f"{self.mount}/Other/cutmove.bin");
+        self.machine.succeed(f"mv {self.mount}/Other/cutmove.bin {self.mount}/Games/Library/cutmove.bin >/dev/null 2>&1 & mvp=$!; for i in $(seq 1 200); do ls /sd/drive/tmp/move-* >/dev/null 2>&1 && break; sleep 0.01; done; systemctl kill --signal=KILL drive-door.service || true; wait $mvp || true");
+        self.machine.succeed(f"umount -l {self.mount} || true");
+        self.drive.stop("drive-door");
+        self.drive.startDoor(self.place);
+        bool onSource = self.machine.succeed(f"test -f {self.mount}/Other/cutmove.bin && [ \"$(sha256sum < {self.mount}/Other/cutmove.bin | cut -d' ' -f1)\" = \"{cutSha}\" ] && echo yes || echo no").trim() == "yes";
+        bool onTarget = self.machine.succeed(f"test -f {self.mount}/Games/Library/cutmove.bin && [ \"$(sha256sum < {self.mount}/Games/Library/cutmove.bin | cut -d' ' -f1)\" = \"{cutSha}\" ] && echo yes || echo no").trim() == "yes";
+        Check.that(onSource || onTarget, "a move interrupted by killing the door leaves the file intact on one side and never on neither");
+        self.machine.succeed(f"rm -f {self.mount}/Other/huge.bin {self.mount}/Other/cutmove.bin {self.mount}/Games/Library/cutmove.bin");
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'", 60);
+    }
+
+    private void remoteRenameAndTrashPlaced() {
+        print("A placed folder renamed or moved elsewhere is followed while the rest of the Drive keeps syncing");
+        string gamesId = self.drive.id("Games");
+        string libraryId = self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree").trim();
+        string otherId = self.drive.id("Other");
+
+        // Another machine renames Games/Library -> Games/Retro.
+        self.drive.control(f"move?id={libraryId}&name=Retro");
+        self.machine.waitUntil(f"test -e {self.mount}/Games/Retro/c.bin && ! test -e {self.mount}/Games/Library");
+        string st = self.status();
+        Check.that(!st.contains("waiting for the volume") && st.contains("Games/Library -> Games/Retro"), f"status reports the moved declaration and does not stall: {st}");
+        self.machine.succeed(f"cmp {self.mount}/Games/Retro/c.bin {self.drive.source}/c");
+        // Rest of Drive and the moved placed folder both continue syncing.
+        self.drive.put(otherId, "meanwhile.bin", "a");
+        self.machine.succeed(f"echo retro > {self.mount}/Games/Retro/retro.txt");
+        self.machine.waitUntil(f"test -e {self.mount}/Other/meanwhile.bin && curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py retro.txt | grep -q ' {libraryId} '");
+
+        // Another machine renames ancestor Games -> Emulation.
+        self.drive.control(f"move?id={gamesId}&name=Emulation");
+        self.machine.waitUntil(f"test -e {self.mount}/Emulation/Retro/c.bin && ! test -e {self.mount}/Games");
+        Check.that(self.status().contains("Games/Library -> Emulation/Retro"), f"ancestor rename is followed too: {self.status()}");
+        // Survives a restart of both engine and door.
+        self.drive.stop("drive-engine");
+        self.drive.stop("drive-door");
+        self.machine.succeed(f"umount -l {self.mount} || true");
+        self.drive.startEngine("--quiet 1 --budget-files 0 --delete-limit 0 --pin Games/Library/Sub --place Games/Library=/sd/drive");
+        self.drive.startDoor(self.place);
+        self.machine.waitUntil(f"cmp -s {self.mount}/Emulation/Retro/c.bin {self.drive.source}/c");
+        Check.that(self.status().contains("Games/Library -> Emulation/Retro") && !self.status().contains("waiting for the volume"), "followed placement survives restart");
+
+        print("A placed folder trashed elsewhere deletes nothing on the volume without a yes");
+        self.drive.control(f"trash?id={libraryId}");
+        self.machine.waitUntil(f"drive status --runtime {self.drive.runtime} | grep -q 'deletions held'");
+        string held = self.drive.drive("held");
+        Check.that(held.contains("Emulation/Retro/") && held.contains("on the Drive"), f"drive held names the trashed placed folder: {held}");
+        self.machine.succeed(f"cmp /sd/drive/tree/c.bin {self.drive.source}/c && cmp {self.mount}/Emulation/Retro/c.bin {self.drive.source}/c");
+        // Explicit yes detaches it without deleting anything on the volume, and the rest of the Drive keeps syncing.
+        self.drive.drive("resume");
+        self.machine.waitUntil(f"! test -e {self.mount}/Emulation/Retro && ! (drive status --runtime {self.drive.runtime} | grep -q 'deletions held')");
+        self.machine.succeed(f"cmp /sd/drive/tree/c.bin {self.drive.source}/c");  // volume data untouched
+        self.drive.put(otherId, "after-trash.bin", "b");
+        self.machine.waitUntil(f"test -e {self.mount}/Other/after-trash.bin && cmp -s {self.mount}/Other/after-trash.bin {self.drive.source}/b");
+    }
+
     public void check() {
         self.prepare();
         self.absentAtFirst();
@@ -180,6 +307,8 @@ class PlacementScenario {
         self.back();
         self.replaced();
         self.evictedOnVolume();
+        self.crossBoundaryMoves();
+        self.remoteRenameAndTrashPlaced();
     }
 }
 

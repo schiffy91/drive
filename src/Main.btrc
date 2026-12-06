@@ -118,6 +118,7 @@ class Drive {
         for declared in options.values("--place-device") {
             if (!door.volumes.require(declared)) { throw f"--place-device wants LOCATION=DEVICE for a placed location, not {declared}"; }
         }
+        door.volumes.loadFollowed();
         UserspaceOptions mounting = UserspaceOptions();
         mounting.name = "drive";
         mounting.passthrough = true;

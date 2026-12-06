@@ -495,6 +495,11 @@ class Engine {
             self.thumbnails.onBrowse(self.store, message.substring(7, message.length - 7));
             return;
         }
+        if (message.startsWith("relocated\t") && self.doorSpeaks == self.speaks) {
+            Vector<string> parts = Strings.split(message, "\t");
+            if (parts.length == 3) { self.store.relocated("", parts.get(1), parts.get(2)); }
+            return;
+        }
         Vector<string> words = Strings.split(message, " ");
         bool opening = words.length == 4 && words.get(0) == "open";
         if (!opening && !(words.length == 6 && words.get(0) == "fetch")) { return; }
@@ -646,8 +651,9 @@ class Engine {
         if (words.length == 1 && words.get(0) == "progress") { return self.progress(door != null && door.isOpen()); }
         if (words.length == 1 && words.get(0) == "status") {
             Vector<string> missing = self.store.missing();
+            Vector<string> relocated = self.store.volumes.relocatedSummary();
             string catching = self.mirror.farBehind() ? f" (far behind the Drive, {self.mirror.feedPages} pages read)" : self.behind ? " (catching up with the Drive)" : "";
-            return f"{self.online ? "online" : self.refused() ? "sign-in refused" : "offline"}, door {self.doorSays(door != null && door.isOpen())}, {self.store.folderCount()} folders, {self.held.length} waiting, {self.uploader.waiting()} changes to send{self.uploader.driveFull() ? " (the Drive is full)" : ""}{catching}, {self.wanted.length} to download{self.paused ? " (paused)" : ""}{self.cramped && self.wanted.length > 0 ? " (no room on the disk)" : ""}{self.storeFull ? ", cannot record the change feed position (no room on the disk)" : ""}{self.uploader.refusedSummary()}{self.uploader.braked || self.mirror.braked ? ", deletions held" : ""}{missing.length > 0 ? ", waiting for the volume of " + Strings.join(missing, ", ") : ""}\n";
+            return f"{self.online ? "online" : self.refused() ? "sign-in refused" : "offline"}, door {self.doorSays(door != null && door.isOpen())}, {self.store.folderCount()} folders, {self.held.length} waiting, {self.uploader.waiting()} changes to send{self.uploader.driveFull() ? " (the Drive is full)" : ""}{catching}, {self.wanted.length} to download{self.paused ? " (paused)" : ""}{self.cramped && self.wanted.length > 0 ? " (no room on the disk)" : ""}{self.storeFull ? ", cannot record the change feed position (no room on the disk)" : ""}{self.uploader.refusedSummary()}{self.uploader.braked || self.mirror.braked ? ", deletions held" : ""}{missing.length > 0 ? ", waiting for the volume of " + Strings.join(missing, ", ") : ""}{relocated.length > 0 ? ", placement moved (" + Strings.join(relocated, ", ") + "; update services.drive.placements)" : ""}\n";
         }
         return "unknown command\n";
     }
@@ -754,6 +760,28 @@ class Engine {
         return false;
     }
 
+    private void syncPlacements(Channel? door) {
+        if (door != null && door.isOpen()) {
+            for (int index = 0; index < self.store.volumes.paths.length; index++) {
+                door.send(f"placed\t{index}\t{self.store.volumes.paths.get(index)}");
+            }
+        }
+        if (self.store.volumesMovedFrom.length == 0) { return; }
+        for (int index = 0; index < self.store.volumesMovedFrom.length; index++) {
+            string from = self.store.volumesMovedFrom.get(index);
+            string to = self.store.volumesMovedTo.get(index);
+            Console.error(f"drive: placement {from} moved to {to}; update services.drive.placements");
+            for (int p = 0; p < self.pins.length; p++) {
+                string pin = self.pins.get(p);
+                if (pin == from) { self.pins.set(p, to); }
+                else if (pin.startsWith(from + "/")) { self.pins.set(p, to + pin.substring(from.length, pin.length - from.length)); }
+            }
+        }
+        self.store.volumesMovedFrom.clear();
+        self.store.volumesMovedTo.clear();
+        self.wantAll();
+    }
+
     public void run() {
         // Two engines on one store would each send what the other already sent.
         if (!StorePaths.lock(self.store.temporary("../engine.lock"))) { throw "Another engine is already working on this store"; }
@@ -762,6 +790,16 @@ class Engine {
         self.store.scan();
         long long scanned = MonotonicClock.milliseconds();
         self.loadPins();
+        for (int index = 0; index < self.store.volumes.paths.length; index++) {
+            string from = self.store.volumes.declaredPaths.get(index);
+            string to = self.store.volumes.paths.get(index);
+            if (from == to) { continue; }
+            for (int p = 0; p < self.pins.length; p++) {
+                string pin = self.pins.get(p);
+                if (pin == from) { self.pins.set(p, to); }
+                else if (pin.startsWith(from + "/")) { self.pins.set(p, to + pin.substring(from.length, pin.length - from.length)); }
+            }
+        }
         self.wantAll();
         long long listed = MonotonicClock.milliseconds();
         Channel? control = Channel.listen(self.socket.replace("door.sock", "engine.sock"));
@@ -774,8 +812,12 @@ class Engine {
                 door = Channel.connect(self.socket);
                 self.doorSpeaks = Channel.silent();
                 self.strangerSaid = false;
-                if (door != null) { door.send(f"hello {self.speaks}"); }
+                if (door != null) {
+                    door.send(f"hello {self.speaks}");
+                    self.syncPlacements(door);
+                }
             }
+            if (self.store.volumesMovedFrom.length > 0) { self.syncPlacements(door); }
             if (self.store.attend()) {  // a volume came or went
                 self.wantAll();
                 self.due = 0LL;
@@ -785,6 +827,7 @@ class Engine {
             // sending has been written down here, and it would be taken for a stranger of the same name.
             if (MonotonicClock.milliseconds() >= self.due && !self.uploader.sending()) {
                 self.current();
+                if (self.store.volumesMovedFrom.length > 0) { self.syncPlacements(door); }
                 // A Drive that cannot be reached is asked again soon: the engine starts with the machine, before its
                 // network is up, and must not sit out a whole interval before its first word with the Drive.
                 // Only when there was no answer at all: a Drive that answered with a refusal is not asked the more often for it.

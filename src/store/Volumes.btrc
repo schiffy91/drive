@@ -1,4 +1,5 @@
 import Library.System.FileSystem;
+import Library.System.FileSystem.IO;
 
 import ./StoreFile.btrc;
 
@@ -7,20 +8,83 @@ import ./StoreFile.btrc;
 // store of its own (tree/, ids/, trash/, tmp/), because a hard link cannot cross filesystems.
 class Volumes {
     public string root;  // the main store
-    public Vector<string> paths = [];
+    public Vector<string> declaredPaths = [];  // paths declared by --place (before any remote rename)
+    public Vector<string> paths = [];  // current logical paths in the tree (follows remote renames/moves)
     public Vector<string> locations = [];
     public Vector<string> devices = [];  // for each, a device that must exist for the volume to count as here; "" for none
 
     public Volumes(string root) { self.root = root; }
 
+    // Hard-link path for a Drive file id in `home`'s `ids/` directory.
+    class string idLink(string home, string id) {
+        string bucket = id.length >= 2 ? id.substring(id.length - 2, 2) : "__";
+        return f"{home}/ids/{bucket}/{id}";
+    }
+
     // "PATH=LOCATION"; false when it is not that.
     public bool place(string declared) {
         int at = declared.indexOf("=");
         if (at <= 0 || at + 1 >= declared.length) { return false; }
-        self.paths.push(declared.substring(0, at));
+        string path = declared.substring(0, at);
+        self.declaredPaths.push(path);
+        self.paths.push(path);
         self.locations.push(declared.substring(at + 1, declared.length - at - 1));
         self.devices.push("");
         return true;
+    }
+
+    // Load followed paths persisted after a remote rename or move of a placed folder or one above it.
+    public void loadFollowed() {
+        string file = self.root + "/placed";
+        if (!FileSystem.exists(file)) { return; }
+        for line in Strings.split(FileSystem.readText(file), "\n") {
+            Vector<string> parts = Strings.split(line.trim(), "\t");
+            if (parts.length != 2 || parts.get(0).isEmpty() || parts.get(1).isEmpty()) { continue; }
+            int index = self.declaredPaths.indexOf(parts.get(0));
+            if (index >= 0) { self.paths.set(index, parts.get(1)); }
+        }
+    }
+
+    public void saveFollowed() {
+        Vector<string> lines = [];
+        for (int index = 0; index < self.paths.length; index++) {
+            if (self.paths.get(index) != self.declaredPaths.get(index)) { lines.push(f"{self.declaredPaths.get(index)}\t{self.paths.get(index)}"); }
+        }
+        string file = self.root + "/placed";
+        if (lines.length == 0) {
+            StorePaths.remove(file);
+            return;
+        }
+        string staged = self.root + "/tmp/placed.new";
+        if (Path.writeAll(staged, Strings.join(lines, "\n") + "\n") && StorePaths.rename(staged, file)) { return; }
+        StorePaths.remove(staged);
+    }
+
+    // Update any placed folder at or under `fromLogical` when another machine renames or moves it to `toLogical`.
+    public bool followMove(string fromLogical, string toLogical) {
+        if (fromLogical.isEmpty() || toLogical.isEmpty() || fromLogical == toLogical) { return false; }
+        bool changed = false;
+        for (int index = 0; index < self.paths.length; index++) {
+            string current = self.paths.get(index);
+            if (current == fromLogical) {
+                self.paths.set(index, toLogical);
+                changed = true;
+            } else if (current.startsWith(fromLogical + "/")) {
+                self.paths.set(index, toLogical + current.substring(fromLogical.length, current.length - fromLogical.length));
+                changed = true;
+            }
+        }
+        if (changed) { self.saveFollowed(); }
+        return changed;
+    }
+
+    // Placements whose path on the Drive moved away from the declared `--place` path.
+    public Vector<string> relocatedSummary() {
+        Vector<string> moved = [];
+        for (int index = 0; index < self.paths.length; index++) {
+            if (self.paths.get(index) != self.declaredPaths.get(index)) { moved.push(f"{self.declaredPaths.get(index)} -> {self.paths.get(index)}"); }
+        }
+        return moved;
     }
 
     // "LOCATION=DEVICE": the volume is gone the moment its device is, however long the kernel still answers

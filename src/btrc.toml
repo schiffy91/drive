@@ -59,6 +59,7 @@ symbols = [
 	"driveSetModified",
 	"driveRelease",
 	"driveSeek",
+	"driveCopyRange",
 	"driveCopyInto",
 	"driveLink",
 	"driveRename",

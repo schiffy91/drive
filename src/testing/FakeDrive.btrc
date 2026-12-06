@@ -454,6 +454,23 @@ class FakeDrive {
             target.file.thumbnailLink = request.bodyBytes.length == 0 ? "" : f"http://{request.header("host")}/thumbnails/{target.file.id}?v={target.file.version + 1LL}";
             self.changed(target);
             return HTTPResponse.json(self.describe(target).stringify());
+        } else if (action == "move") {  // another machine renames or moves an entry
+            FakeEntry? target = self.entry(query.getOrDefault("id", ""));
+            if (target == null) { return self.missing(); }
+            if (query.has("name")) { target.file.name = query.get("name"); }
+            if (query.has("parent")) {
+                string nextParent = query.get("parent");
+                if (self.entry(nextParent) == null) { return self.missing(); }
+                target.file.parent = nextParent;
+            }
+            self.changed(target);
+            return HTTPResponse.json(self.describe(target).stringify());
+        } else if (action == "trash") {  // another machine trashes an entry
+            FakeEntry? target = self.entry(query.getOrDefault("id", ""));
+            if (target == null) { return self.missing(); }
+            target.file.trashed = true;
+            self.changed(target);
+            return HTTPResponse.json(self.describe(target).stringify());
         } else if (action == "delete") {  // gone for good, as after the trash is emptied
             FakeEntry? target = self.entry(query.getOrDefault("id", ""));
             if (target == null) { return self.missing(); }

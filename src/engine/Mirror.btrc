@@ -173,6 +173,7 @@ class Mirror {
         Map<string, bool> pendingLocal = uploader == null ? {} : uploader.pendingRemovals();
         Vector<string> gone = [];
         int deletions = 0;
+        string placedDeleted = "";
         for id in self.store.knownFolders() {
             if (live.has(id) || pendingLocal.has(id)) { continue; }
             string folder = self.store.folderPath(id);
@@ -182,6 +183,7 @@ class Mirror {
             if (!parent.isEmpty() && self.store.knows(parent) && !live.has(parent)) { continue; }  // parent folder goes too
             gone.push(id);
             deletions += self.store.weight(id);
+            if (placedDeleted.isEmpty() && self.store.anchorsId(id)) { placedDeleted = self.store.logical(folder); }
         }
         for id in self.store.knownFiles() {
             if (live.has(id) || pendingLocal.has(id) || self.store.changedHere(id)) { continue; }
@@ -192,6 +194,13 @@ class Mirror {
             if (!parent.isEmpty() && self.store.knows(parent) && !live.has(parent)) { continue; }  // parent folder goes too
             gone.push(id);
             deletions++;
+        }
+        if (!self.allowDeletions && !placedDeleted.isEmpty()) {
+            if (!self.braked) { Console.error(f"drive: catching up found placed folder {placedDeleted} deleted on the Drive; waiting for 'drive resume'"); }
+            self.pendingGone = gone;
+            self.pendingPosition = start;
+            self.braked = true;
+            return -2;
         }
         if (!self.allowDeletions && deletions > 0 && Planner.tooManyDeletions(self.streak + deletions, self.store.entryCount(), self.deleteLimit, self.deletePercent)) {
             if (!self.braked) { Console.error(f"drive: catching up found {self.streak + deletions} deletions on the Drive; waiting for 'drive resume'"); }
@@ -262,8 +271,17 @@ class Mirror {
             return failure != null && failure.kind == DRIVE_EXPIRED ? -3 : -1;
         }
         int deletions = 0;
+        string placedDeleted = "";
         for change in page.changes {
-            if (self.deletes(change) && self.store.knows(change.id)) { deletions += self.store.weight(change.id); }
+            if (self.deletes(change) && self.store.knows(change.id)) {
+                deletions += self.store.weight(change.id);
+                if (placedDeleted.isEmpty() && self.store.anchorsId(change.id)) { placedDeleted = self.store.logical(self.store.folderPath(change.id)); }
+            }
+        }
+        if (!self.allowDeletions && !placedDeleted.isEmpty()) {
+            if (!self.braked) { Console.error(f"drive: the Drive trashed placed folder {placedDeleted}; waiting for 'drive resume'"); }
+            self.braked = true;
+            return -2;
         }
         if (!self.allowDeletions && deletions > 0 && Planner.tooManyDeletions(self.streak + deletions, self.store.entryCount(), self.deleteLimit, self.deletePercent)) {
             if (!self.braked) { Console.error(f"drive: the Drive reports {self.streak + deletions} deletions and counting; the rest are waiting for 'drive resume'"); }

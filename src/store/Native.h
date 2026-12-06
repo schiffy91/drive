@@ -287,21 +287,26 @@ static inline long driveSeek(int descriptor, long offset, int hole) {
 	return found < 0 ? -1 : (long)found;
 }
 
-// Copy `length` bytes from the start of `source` to `offset` in `target`.
-static inline int driveCopyInto(int target, long offset, int source, long length) {
+// Copy `length` bytes from `sourceOffset` in `source` to `targetOffset` in `target`.
+static inline int driveCopyRange(int target, long targetOffset, int source, long sourceOffset, long length) {
 	unsigned char buffer[65536];
 	long done = 0;
 	while (done < length) {
 		size_t want = (size_t)(length - done < (long)sizeof(buffer) ? length - done : (long)sizeof(buffer));
-		ssize_t got = pread(source, buffer, want, (off_t)done);
+		ssize_t got = pread(source, buffer, want, (off_t)(sourceOffset + done));
 		if (got <= 0) {
 			if (got == 0) { errno = EIO; }
 			return -1;
 		}
-		if (pwrite(target, buffer, (size_t)got, (off_t)(offset + done)) != got) { return -1; }
+		if (pwrite(target, buffer, (size_t)got, (off_t)(targetOffset + done)) != got) { return -1; }
 		done += got;
 	}
 	return 0;
+}
+
+// Copy `length` bytes from the start of `source` to `offset` in `target`.
+static inline int driveCopyInto(int target, long offset, int source, long length) {
+	return driveCopyRange(target, offset, source, 0L, length);
 }
 
 // Read a small file to its end, for files that do not say how long they are,

@@ -76,6 +76,8 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
     private long long looked = 0LL;
     private string lastBrowsed = "";
     private long long lastBrowsedAt = 0LL;
+    private Vector<long> forgetParents = [];  // kernel dentries to invalidate right after a cross-volume move replies
+    private Vector<string> forgetNames = [];
 
     public Door(string store, string socket) {
         self.store = store;
@@ -326,14 +328,183 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
         else { self.inner.removeDirectory(reply, parent, name); }
     }
 
+    private void carryAttributes(StoreFile from, StoreFile to) {
+        for name in ["id", "parent", "name", "local", "version", "revision", "sha256", "state", "synced", "thumbnail"] {
+            string value = from.attribute(name);
+            if (!value.isEmpty()) { to.setAttribute(name, value); }
+        }
+    }
+
+    // Copy a file, symlink, or directory tree into a staged path on another volume, preserving sparse extents,
+    // Drive attributes, timestamps, and permissions. Returns false on any error without touching the source.
+    private bool copyEntry(string sourceReal, string stagedReal) {
+        if (FileSystem.isSymlink(sourceReal)) {
+            string linkTarget = FileSystem.readLink(sourceReal);
+            return !linkTarget.isEmpty() && FileSystem.symlink(linkTarget, stagedReal) == 0;
+        }
+        FileStatus st = FileSystem.stat(sourceReal);
+        if (!st.exists()) { return false; }
+        int perms = st.permissions();
+        if (st.isDir()) {
+            if (FileSystem.mkdir(stagedReal, 0o755) != 0 && !FileSystem.isDir(stagedReal)) { return false; }
+            StoreFile? from = StoreFile.open(sourceReal);
+            StoreFile? to = StoreFile.open(stagedReal);
+            if (from == null || to == null) { return false; }
+            self.carryAttributes(from, to);
+            for child in FileSystem.listDir(sourceReal) {
+                if (!self.copyEntry(f"{sourceReal}/{child}", f"{stagedReal}/{child}")) { return false; }
+            }
+            to.setModified(from.modified());
+            to.synchronize();
+            if (perms != 0o755) { FileSystem.chmod(stagedReal, perms); }
+            return true;
+        }
+        StoreFile? from = StoreFile.open(sourceReal);
+        StoreFile? to = StoreFile.open(stagedReal, true, true);
+        if (from == null || to == null) { return false; }
+        self.carryAttributes(from, to);
+        long long size = from.size();
+        if (!to.resize(size)) { return false; }
+        if (from.attribute("state") == "cloud") {
+            long long at = 0LL;
+            while (at < size) {
+                long long dataStart = from.firstPresent(at);
+                if (dataStart >= size) { break; }
+                long long dataEnd = from.firstMissing(dataStart);
+                if (dataEnd < 0LL || dataEnd > size) { dataEnd = size; }
+                if (dataEnd > dataStart && !to.copyRange(dataStart, from, dataStart, dataEnd - dataStart)) { return false; }
+                at = dataEnd;
+            }
+        } else if (size > 0LL && !to.fill(0LL, from, size)) {
+            return false;
+        }
+        to.setAccessed(from.accessed());
+        to.setModified(from.modified());
+        if (!to.synchronize()) { return false; }
+        to.close();
+        if (perms != 0o644) { FileSystem.chmod(stagedReal, perms); }
+        return true;
+    }
+
+    // Move `ids/` hard links for every tracked file in `targetReal` from `sourceHome` to `targetHome`.
+    private void reindexEntry(string targetReal, string targetHome, string sourceHome) {
+        if (FileSystem.isSymlink(targetReal)) { return; }
+        if (FileSystem.isDir(targetReal)) {
+            for child in FileSystem.listDir(targetReal) { self.reindexEntry(f"{targetReal}/{child}", targetHome, sourceHome); }
+            return;
+        }
+        StoreFile? held = StoreFile.open(targetReal);
+        string id = held == null ? "" : held.attribute("id");
+        if (id.isEmpty()) { return; }
+        string targetLink = Volumes.idLink(targetHome, id);
+        FileSystem.mkdirp(PathTools.dirname(targetLink));
+        StorePaths.remove(targetLink);
+        if (StorePaths.link(targetReal, targetLink)) { StorePaths.remove(Volumes.idLink(sourceHome, id)); }
+    }
+
+    // Move a file or folder across a placed volume boundary: stage whole onto the target volume, sync it,
+    // commit atomically, reindex ids/, and only then remove the source. If cut off at any point the file
+    // stays whole on one side and never on neither.
+    private void moveAcrossVolumes(UserspaceDoneReply reply, long parent, string name, long newParent, string newName, string source, string target, bool exclusive, bool exchange) {
+        if (exchange) {
+            reply.fail(UserspaceError.notPermitted());
+            return;
+        }
+        int srcIndex = self.volumes.holding(source);
+        int dstIndex = self.volumes.holding(target);
+        if ((srcIndex >= 0 && !self.volumes.present(srcIndex)) || (dstIndex >= 0 && !self.volumes.present(dstIndex))) {
+            reply.fail(UserspaceError.fromNative(StorePaths.errnoNxio()));
+            return;
+        }
+        string sourceReal = self.volumes.real(source);
+        string targetReal = self.volumes.real(target);
+        if (!FileSystem.exists(sourceReal) && !FileSystem.isSymlink(sourceReal)) {
+            reply.fail(UserspaceError.notFound());
+            return;
+        }
+        bool targetExists = FileSystem.exists(targetReal) || FileSystem.isSymlink(targetReal);
+        if (exclusive && targetExists) {
+            reply.fail(UserspaceError.exists());
+            return;
+        }
+        bool sourceDir = FileSystem.isDir(sourceReal) && !FileSystem.isSymlink(sourceReal);
+        if (targetExists && !FileSystem.isSymlink(targetReal)) {
+            bool targetDir = FileSystem.isDir(targetReal);
+            if (targetDir && !sourceDir) {
+                reply.fail(UserspaceError.isDirectory());
+                return;
+            }
+            if (!targetDir && sourceDir) {
+                reply.fail(UserspaceError.notDirectory());
+                return;
+            }
+            if (targetDir && FileSystem.listDir(targetReal).length > 0) {
+                reply.fail(UserspaceError.notEmpty());
+                return;
+            }
+        }
+        string sourceHome = self.volumes.home(sourceReal);
+        string targetHome = self.volumes.home(targetReal);
+        FileSystem.mkdirp(targetHome + "/tmp");
+        self.ticket++;
+        string staged = f"{targetHome}/tmp/move-{StorePaths.nowSeconds()}-{self.ticket}";
+        if (!self.copyEntry(sourceReal, staged) || !StorePaths.syncVolume(targetHome)) {
+            int err = StorePaths.lastErrno();
+            if (FileSystem.isDir(staged) && !FileSystem.isSymlink(staged)) { FileSystem.removeRecursive(staged); }
+            else { StorePaths.remove(staged); }
+            if (dstIndex >= 0 && !self.volumes.present(dstIndex)) { reply.fail(UserspaceError.fromNative(StorePaths.errnoNxio())); }
+            else { reply.fail(err > 0 ? UserspaceError.fromNative(err) : UserspaceError.io()); }
+            return;
+        }
+        // Check again that the destination volume did not disappear before committing.
+        if (dstIndex >= 0 && !self.volumes.present(dstIndex)) {
+            if (FileSystem.isDir(staged) && !FileSystem.isSymlink(staged)) { FileSystem.removeRecursive(staged); }
+            else { StorePaths.remove(staged); }
+            reply.fail(UserspaceError.fromNative(StorePaths.errnoNxio()));
+            return;
+        }
+        self.note("moved", target);
+        if (targetExists && !FileSystem.isSymlink(targetReal)) {
+            if (!self.discard(target)) {
+                if (FileSystem.isDir(targetReal)) { StorePaths.removeDirectory(targetReal); }
+                else { StorePaths.remove(targetReal); }
+            }
+        } else if (targetExists) {
+            StorePaths.remove(targetReal);
+        }
+        if (!StorePaths.rename(staged, targetReal)) {
+            int err = StorePaths.lastErrno();
+            if (FileSystem.isDir(staged) && !FileSystem.isSymlink(staged)) { FileSystem.removeRecursive(staged); }
+            else { StorePaths.remove(staged); }
+            reply.fail(err > 0 ? UserspaceError.fromNative(err) : UserspaceError.io());
+            return;
+        }
+        self.reindexEntry(targetReal, targetHome, sourceHome);
+        StorePaths.syncVolume(targetHome);
+        if (sourceDir) { FileSystem.removeRecursive(sourceReal); }
+        else { StorePaths.remove(sourceReal); }
+        Channel? engine = self.asked();
+        if (sourceDir && engine != null) { engine.send(f"relocated\t{sourceReal}\t{targetReal}"); }
+        self.forgetParents.push(newParent);
+        self.forgetNames.push(newName);
+        self.forgetParents.push(parent);
+        self.forgetNames.push(name);
+        reply.done();
+    }
+
     public void rename(UserspaceDoneReply reply, long parent, string name, long newParent, string newName, bool exclusive, bool exchange) {
         if (self.readOnly) {
             reply.fail(self.readOnlyError());
             return;
         }
+        string source = self.below(parent, name);
         string target = self.below(newParent, newName);
-        if (self.volumes.anchors(self.below(parent, name)) || self.volumes.anchors(target)) {
+        if (self.volumes.anchors(source) || self.volumes.anchors(target)) {
             reply.fail(UserspaceError.fromNative(StorePaths.errnoBusy()));
+            return;
+        }
+        if (self.volumes.holding(source) != self.volumes.holding(target)) {
+            self.moveAcrossVolumes(reply, parent, name, newParent, newName, source, target, exclusive, exchange);
             return;
         }
         string full = self.volumes.real(target);
@@ -345,7 +516,7 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
             self.discard(target);
         }
         self.note("moved", target);
-        if (exchange) { self.note("moved", self.below(parent, name)); }
+        if (exchange) { self.note("moved", source); }
         self.inner.rename(reply, parent, name, newParent, newName, exclusive, exchange);
     }
 
@@ -405,6 +576,19 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
             string message = engine.receive();
             if (message.isEmpty()) { break; }
             if (Channel.greeted(message) > 0) { self.engineSpeaks = Channel.greeted(message); }
+            if (message.startsWith("placed\t")) {
+                Vector<string> parts = Strings.split(message, "\t");
+                if (parts.length == 3) {
+                    int index = parts.get(1).toInt();
+                    if (index >= 0 && index < self.volumes.paths.length && self.volumes.paths.get(index) != parts.get(2)) {
+                        self.volumes.paths.set(index, parts.get(2));
+                        if (index < self.showing.length && self.showing.get(index) == 1) {
+                            self.inner.redirect(self.volumes.stand(index), self.volumes.shown(index));
+                        }
+                    }
+                }
+                continue;
+            }
             Vector<string> words = Strings.split(message, " ");
             if (words.length == 3 && words.get(0) == "done" && self.knocks.has(words.get(1).toLong())) { self.admitted(words.get(1).toLong(), words.get(2)); }
             else if (words.length == 3 && words.get(0) == "done") { self.finished(words.get(1).toLong(), words.get(2)); }
@@ -438,6 +622,11 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
             Channel? engine = self.engine;
             int ready = Channel.wait(mount.handle(), self.listener.handle(), engine == null ? -1 : engine.handle(), 1000);
             if ((ready & 1) != 0 && !mount.step()) { break; }
+            if (self.forgetParents.length > 0) {
+                for (int i = 0; i < self.forgetParents.length; i++) { mount.forgetName(self.forgetParents.get(i), self.forgetNames.get(i)); }
+                self.forgetParents.clear();
+                self.forgetNames.clear();
+            }
             if ((ready & 2) != 0) {
                 Channel? arrived = self.listener.accept();
                 if (arrived != null) {
