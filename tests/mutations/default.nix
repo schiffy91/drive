@@ -87,6 +87,13 @@ let
       sees = "FAIL: held deletions are never removed from trash, however old";
     }
     {
+      rule = "deletions made here a few at a time are held once they add up to a batch";
+      scenario = ../held;
+      mutation = cut "engine/Uploader.btrc" "int totalDeletions = self.recentDeletions.length + self.removals.length;" "int totalDeletions = self.removals.length;";
+      at = "Deletions made a few at a time are held once they add up to a batch, also across a restart";
+      sees = "timed out waiting for drive held --runtime /run/drive-test | grep -q '  here$'";
+    }
+    {
       rule = "only what the Drive calls removed or trashed is taken for a deletion";
       scenario = ../refusals;
       mutation = cut "engine/Mirror.btrc" "return change.removed || (file != null && file.trashed);" "return change.removed || file == null || file.trashed;";

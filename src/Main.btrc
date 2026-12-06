@@ -173,6 +173,7 @@ class Drive {
         for pattern in options.values("--ignore") { engine.uploader.ignored.push(pattern); }
         engine.uploader.quietSeconds = options.option("--quiet", "5").toInt();
         engine.uploader.deleteLimit = options.option("--delete-limit", "50").toInt();
+        engine.uploader.deleteWindowSeconds = options.option("--delete-window", "600").toInt();
         engine.uploader.fullSeconds = options.option("--full-wait", "300").toInt();
         engine.uploader.overwriteConflicts = options.has("--overwrite-conflicts");
         engine.following().deleteLimit = engine.uploader.deleteLimit;

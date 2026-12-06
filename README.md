@@ -83,9 +83,11 @@ says `door of another version`, and each side says once in its log which version
 ## The delete brake
 
 A batch of more deletions than `--delete-limit` (50), or of more than three when they are over a tenth of
-everything there is, made here or reported by the Drive, is not carried out. It waits, listed by
-`drive held`, until `drive resume` or `drive keep`. The batch is still held after the engine or the
-machine restarts, and a yes covers only the batch that was waiting when it was given.
+everything there is, made here or reported by the Drive, is not carried out. On the Drive's side the count
+runs across pages of the change feed until the store is current; on this machine it adds up every deletion
+made within `--delete-window` (ten minutes), and both counts survive a restart of the engine. Once past the
+limit the rest wait, listed by `drive held`, until `drive resume` or `drive keep`. The batch is still held
+after the engine or the machine restarts, and a yes covers only the batch that was waiting when it was given.
 
 ## When in doubt
 

@@ -44,6 +44,8 @@ class Uploader {
     public int quietSeconds = 5;
     public int deleteLimit = 50;  // 0: no brake
     public int deletePercent = 10;
+    public int deleteWindowSeconds = 600;  // stretch of time over which local deletions add up toward the brake; 0 counts one pass
+    private Vector<long long> recentDeletions = [];  // Unix seconds of local deletions already sent within the window
     public bool overwriteConflicts = false;  // the conflict rule switched off: the last writer wins
     public bool braked = false;
     public int fullSeconds = 300;  // how long nothing is uploaded after the Drive says it is full
@@ -57,6 +59,49 @@ class Uploader {
     public Uploader(DriveApi api, Store store) {
         self.api = api;
         self.store = store;
+        self.loadRecentDeletions();
+    }
+
+    private void loadRecentDeletions() {
+        string path = self.store.journal("deleted");
+        if (!FileSystem.exists(path)) { return; }
+        for line in Strings.split(FileSystem.readText(path), "\n") {
+            long long when = line.trim().toLong();
+            if (when > 0LL) { self.recentDeletions.push(when); }
+        }
+    }
+
+    private void saveRecentDeletions() {
+        string path = self.store.journal("deleted");
+        if (self.recentDeletions.length == 0) {
+            StorePaths.remove(path);
+            return;
+        }
+        Vector<string> lines = [];
+        for when in self.recentDeletions { lines.push(f"{when}"); }
+        string staged = self.store.journal("deleted.new");
+        if (Path.writeAll(staged, Strings.join(lines, "\n") + "\n") && StorePaths.rename(staged, path)) { return; }
+        StorePaths.remove(staged);
+    }
+
+    private void pruneRecentDeletions() {
+        if (self.recentDeletions.length == 0) { return; }
+        long long now = StorePaths.nowSeconds();
+        long long cutoff = self.deleteWindowSeconds > 0 ? now - (long long)self.deleteWindowSeconds : now + 1LL;
+        Vector<long long> kept = [];
+        for when in self.recentDeletions {
+            if (when >= cutoff && when <= now + 60LL) { kept.push(when); }
+        }
+        if (kept.length != self.recentDeletions.length) {
+            self.recentDeletions = kept;
+            self.saveRecentDeletions();
+        }
+    }
+
+    private void noteDeletion() {
+        if (self.deleteLimit <= 0 || self.deleteWindowSeconds <= 0 || self.allowed) { return; }
+        self.recentDeletions.push(StorePaths.nowSeconds());
+        self.saveRecentDeletions();
     }
 
     private void add(string path) {
@@ -554,6 +599,7 @@ class Uploader {
         if (action == PLAN_TRASH_REMOTE) {
             if (self.api.trash(id) == null) { return self.fails("trashing an entry on the Drive"); }
             self.trashed++;
+            self.noteDeletion();
         }
         self.store.released(id, kept);
         if (action == PLAN_RESTORE && remote != null) { self.store.add(remote); }  // changed there since: it comes back
@@ -575,22 +621,32 @@ class Uploader {
         long long until = MonotonicClock.milliseconds() + (long long)self.sliceMilliseconds;
         int worked = 0;
         self.follow();
-        if (!self.allowed && Planner.tooManyDeletions(self.removals.length, self.store.entryCount() + self.removals.length, self.deleteLimit, self.deletePercent)) {
-            if (!self.braked) { Console.error(f"drive: {self.removals.length} deletions are waiting for 'drive resume'"); }
-            self.braked = true;
-        } else {
-            while (self.tried < self.removals.length) {
-                if (worked > 0 && MonotonicClock.milliseconds() >= until) {
-                    self.unfinished = true;
-                    return;
+        self.pruneRecentDeletions();
+        int totalDeletions = self.recentDeletions.length + self.removals.length;
+        if (self.removals.length > 0) {
+            if (!self.allowed && Planner.tooManyDeletions(totalDeletions, self.store.entryCount() + totalDeletions, self.deleteLimit, self.deletePercent)) {
+                if (!self.braked) { Console.error(f"drive: {self.removals.length} deletions ({totalDeletions} in the last {self.deleteWindowSeconds} s) are waiting for 'drive resume'"); }
+                self.braked = true;
+            } else {
+                while (self.tried < self.removals.length) {
+                    if (worked > 0 && MonotonicClock.milliseconds() >= until) {
+                        self.unfinished = true;
+                        return;
+                    }
+                    bool done = false;
+                    try { done = self.remove(self.removals.get(self.tried)); } catch (string error) { Console.error(f"drive: {error}"); }
+                    self.follow();
+                    worked++;
+                    if (done) { self.removals.remove(self.tried); } else { self.tried++; }  // one that fails waits for the next round
                 }
-                bool done = false;
-                try { done = self.remove(self.removals.get(self.tried)); } catch (string error) { Console.error(f"drive: {error}"); }
-                self.follow();
-                worked++;
-                if (done) { self.removals.remove(self.tried); } else { self.tried++; }  // one that fails waits for the next round
+                if (self.removals.length == 0) {
+                    if (self.allowed) {
+                        self.recentDeletions.clear();
+                        self.saveRecentDeletions();
+                    }
+                    self.allowed = false;
+                }
             }
-            if (self.removals.length == 0) { self.allowed = false; }
         }
         while (self.paths.length > 0) {  // a conflict adds a path while this runs
             if (worked > 0 && MonotonicClock.milliseconds() >= until) {

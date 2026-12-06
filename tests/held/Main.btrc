@@ -188,12 +188,43 @@ class HeldScenario {
         self.machine.waitUntil(f"test \"$(ls {self.mount}/Untouched | wc -l)\" = 5");
     }
 
+    private void gradualDeletions() {
+        print("Deletions made a few at a time are held once they add up to a batch, also across a restart");
+        self.machine.succeed(f"rm {self.mount}/Saves/Saves-1.sav {self.mount}/Saves/Saves-2.sav");
+        self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py Saves-2.sav | grep -q ' True$' && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        self.drive.stop("drive-engine");
+        self.drive.startEngine(self.engine);
+        self.drive.connected();
+        self.machine.succeed(f"rm {self.mount}/Saves/Saves-3.sav {self.mount}/Saves/Saves-4.sav");
+        self.waits("  here");
+        string held = self.held();
+        Check.that(held.contains("Saves/Saves-3.sav") && held.contains("Saves/Saves-4.sav") && held.contains("2 waiting"), f"the next two deletions cross the limit in total and wait:\n{held}");
+        Check.that(self.drive.remote("Saves-3.sav").contains(" False") && self.drive.remote("Saves-4.sav").contains(" False"), "neither of the held files was trashed on the Drive");
+        string back = self.drive.drive("keep");
+        Check.that(back.contains("2 entries are coming back"), f"drive keep brings back the held part of the gradual batch: {back}");
+        self.machine.waitUntil(f"test \"$(ls {self.mount}/Saves | wc -l)\" = 3");
+        self.machine.succeed(f"rm {self.mount}/Saves/Saves-3.sav {self.mount}/Saves/Saves-4.sav");
+        self.waits("  here");
+        self.drive.drive("resume");
+        self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py Saves-4.sav | grep -q ' True$' && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        Check.that(self.held().contains("No deletions are waiting"), "after a yes the held deletions go through");
+
+        print("Ordinary deletions spaced apart past the window are not held");
+        self.machine.succeed(f"rm {self.mount}/Untouched/Untouched-1.sav {self.mount}/Untouched/Untouched-2.sav");
+        self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py Untouched-2.sav | grep -q ' True$' && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        self.machine.succeed("date -s '+15 minutes'");
+        self.machine.succeed(f"rm {self.mount}/Untouched/Untouched-3.sav {self.mount}/Untouched/Untouched-4.sav");
+        self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py Untouched-4.sav | grep -q ' True$' && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        Check.that(self.held().contains("No deletions are waiting"), "deletions past the quiet window start fresh and are not held");
+    }
+
     public void check() {
         self.prepare();
         self.acrossRestart();
         self.acrossReboot();
         self.yesCoversOnlyHeld();
         self.trashExpiry();
+        self.gradualDeletions();
     }
 }
 
