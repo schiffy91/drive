@@ -95,6 +95,9 @@ class DriveProgress {
     public string missing = "";
     public string current = "";
     public string store = "";
+    public Vector<string> trashDirs = [];
+    public int trashFiles = 0;
+    public long long trashBytes = 0LL;
     public long long cacheLimit = 0LL;
     public Vector<DrivePin> pins = [];
 
@@ -122,6 +125,7 @@ class DriveProgress {
             else if (name == "missing") { progress.missing = value; }
             else if (name == "current") { progress.current = value; }
             else if (name == "store") { progress.store = value; }
+            else if (name == "trash") { progress.trashDirs.push(value); }
             else if (name == "limits" && words.length == 2) { progress.cacheLimit = words.get(0).toLong(); }
             else if (name == "download" && words.length == 3) {
                 progress.files = words.get(0).toInt();
@@ -214,12 +218,35 @@ class DriveProgress {
 class DriveUsage {
     class string file() { return Environment.get("XDG_RUNTIME_DIR", "/tmp") + "/drive-usage"; }
 
+    class void walkTrash(string folder, Vector<long long> counts) {
+        if (!FileSystem.isDir(folder)) { return; }
+        for name in FileSystem.listDir(folder) {
+            string child = f"{folder}/{name}";
+            if (FileSystem.isSymlink(child)) { continue; }
+            if (FileSystem.isDir(child)) {
+                DriveUsage.walkTrash(child, counts);
+                continue;
+            }
+            StoreFile? file = StoreFile.open(child);
+            if (file == null) { continue; }
+            long long size = file.size();
+            counts.set(0, counts.get(0) + 1LL);
+            counts.set(1, counts.get(1) + (file.attribute("state") == "cloud" ? size - file.lacking() : size));
+            file.close();
+        }
+    }
+
     class string measure(DriveProgress progress) {
         Vector<string> lines = [];
         for pin in progress.pins {
             pin.measure();
             lines.push(pin.line());
         }
+        Vector<long long> trash = [0LL, 0LL];
+        for dir in progress.trashDirs { DriveUsage.walkTrash(dir, trash); }
+        progress.trashFiles = (int)trash.get(0);
+        progress.trashBytes = trash.get(1);
+        lines.push(f"trash\t{progress.trashFiles}\t{progress.trashBytes}");
         return lines.length == 0 ? "" : Strings.join(lines, "\n") + "\n";
     }
 
@@ -227,6 +254,11 @@ class DriveUsage {
     class void apply(DriveProgress progress, string measured) {
         for line in Strings.split(measured, "\n") {
             Vector<string> fields = Strings.split(line, "\t");
+            if (fields.length == 3 && fields.get(0) == "trash") {
+                progress.trashFiles = fields.get(1).toInt();
+                progress.trashBytes = fields.get(2).toLong();
+                continue;
+            }
             if (fields.length != 7 || fields.get(0) != "pin") { continue; }
             for pin in progress.pins {
                 if (pin.path != fields.get(6)) { continue; }

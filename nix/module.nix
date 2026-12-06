@@ -16,7 +16,7 @@ let
     "${drive} engine --store ${lib.escapeShellArg cfg.store} --runtime ${runtime} --credentials ${lib.escapeShellArg credentials}"
     "--machine ${lib.escapeShellArg config.networking.hostName} --quiet ${toString cfg.quietSeconds} --follow ${toString cfg.followSeconds}"
     "--deny-file ${deny} --budget-files ${toString cfg.readers.budgetFiles} --ask ${programs.askSession}/bin/drive-ask-session"
-    "--cache-bytes ${toString cfg.cacheBytes} --free-floor ${toString cfg.freeFloorBytes}"
+    "--cache-bytes ${toString cfg.cacheBytes} --free-floor ${toString cfg.freeFloorBytes} --trash-days ${toString cfg.trashDays}"
     places
   ] ++ map (path: "--pin ${lib.escapeShellArg path}") cfg.pinned
     ++ map (name: "--ignore ${lib.escapeShellArg name}") cfg.ignore
@@ -55,6 +55,7 @@ in {
     placementDevices = lib.mkOption { type = attrsOf (strMatching "/.+"); default = {}; description = "For a placement's folder on its volume, a device path that exists exactly while the volume is attached."; };
     cacheBytes = lib.mkOption { type = ints.unsigned; default = 0; description = "How much content outside pinned folders may stay downloaded; the least recently opened files are given back beyond it. 0 keeps everything."; };
     freeFloorBytes = lib.mkOption { type = ints.unsigned; default = 10 * 1024 * 1024 * 1024; description = "Give content outside pinned folders back when the store's disk has less than this free."; };
+    trashDays = lib.mkOption { type = ints.unsigned; default = 30; description = "Days to keep deleted entries in the store's trash before removing them. 0 keeps them indefinitely."; };
     readers.deny = lib.mkOption { type = listOf str; default = []; description = "Programs that may list the Drive but never cause a download, beside the list the client ships."; };
     readers.budgetFiles = lib.mkOption { type = ints.unsigned; default = 20; description = "Not-downloaded files a program may open per window before someone is asked. 0 never asks."; };
     ignore = lib.mkOption { type = listOf str; default = []; description = "Names of files and folders that stay on this machine and are never sent, beside the client's own list of what programs call their unfinished files."; };

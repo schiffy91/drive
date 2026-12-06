@@ -430,7 +430,13 @@ class Store {
         } else {
             self.unlink(id);
         }
-        if (!StorePaths.rename(path, f"{trash}/{kept}")) { throw f"Cannot move {path} to the trash"; }
+        string keptPath = f"{trash}/{kept}";
+        if (!StorePaths.rename(path, keptPath)) { throw f"Cannot move {path} to the trash"; }
+        StoreFile? trashed = StoreFile.open(keptPath);
+        if (trashed != null && !trashed.setAttribute("trashed", f"{StorePaths.nowSeconds()}")) {
+            if (!FileSystem.isDir(keptPath)) { StorePaths.ownerWritable(keptPath); }
+            trashed.setAttribute("trashed", f"{StorePaths.nowSeconds()}");
+        }
         self.removed++;
         self.settle(PathTools.dirname(path));  // a name it shared with another entry may now be free
         return true;
@@ -799,6 +805,50 @@ class Store {
     public bool changedHere(string id) {
         StoreFile? held = self.file(id);
         return held != null && held.attribute("state") == "local" && !held.attribute("synced").isEmpty() && held.attribute("synced") != held.shape();
+    }
+
+    // Remove entries that have sat in trash/ longer than `days`, on the main store and every attached volume.
+    // Entries still held by the delete brake (or waiting to be trashed on the Drive) are never removed.
+    // Age is counted from when the entry was trashed, never from the file's own modification time.
+    public int emptyTrash(int days, Map<string, bool> preserved) {
+        if (days <= 0) { return 0; }
+        long long now = StorePaths.nowSeconds();
+        long long limit = (long long)days * 86400LL;
+        int removed = 0;
+        for home in self.attachedHomes() {
+            string trash = home + "/trash";
+            if (!FileSystem.isDir(trash)) { continue; }
+            for name in FileSystem.listDir(trash) {
+                string path = f"{trash}/{name}";
+                string id = "";
+                long long since = 0LL;
+                if (!FileSystem.isSymlink(path)) {
+                    StoreFile? held = StoreFile.open(path);
+                    if (held != null) {
+                        id = held.attribute("id");
+                        string stamped = held.attribute("trashed");
+                        if (!stamped.isEmpty()) {
+                            since = stamped.toLong();
+                        } else {
+                            if (!held.setAttribute("trashed", f"{now}")) {
+                                if (!FileSystem.isDir(path)) { StorePaths.ownerWritable(path); }
+                                held.setAttribute("trashed", f"{now}");
+                            }
+                            since = now;
+                        }
+                        held.close();
+                    }
+                }
+                if (preserved.has(name) || (!id.isEmpty() && preserved.has(id))) { continue; }
+                if (since <= 0LL || now - since <= limit) { continue; }
+                if (FileSystem.isDir(path) && !FileSystem.isSymlink(path)) {
+                    if (FileSystem.removeRecursive(path) == 0) { removed++; }
+                } else if (StorePaths.remove(path)) {
+                    removed++;
+                }
+            }
+        }
+        return removed;
     }
 
     public string trashed(string id) {

@@ -80,6 +80,13 @@ let
       sees = "timed out waiting for drive held --runtime /run/drive-test | grep -q 'on the Drive$'";
     }
     {
+      rule = "entries held by the delete brake are never removed from the store's trash";
+      scenario = ../held;
+      mutation = cut "store/Store.btrc" "if (preserved.has(name) || (!id.isEmpty() && preserved.has(id))) { continue; }" "if (false) { continue; }";
+      at = "Old trash is emptied after its days pass, but held deletions stay however old";
+      sees = "FAIL: held deletions are never removed from trash, however old";
+    }
+    {
       rule = "only what the Drive calls removed or trashed is taken for a deletion";
       scenario = ../refusals;
       mutation = cut "engine/Mirror.btrc" "return change.removed || (file != null && file.trashed);" "return change.removed || file == null || file.trashed;";

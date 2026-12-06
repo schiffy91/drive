@@ -56,12 +56,15 @@ class Engine {
     public bool paused = false;  // pinned folders are not being downloaded for now
     public long long cacheBytes = 0LL;  // how much content outside pinned folders may stay downloaded; 0: all of it
     public long long freeFloor = 0LL;  // give content back when the disk has less than this free
+    public int trashDays = 30;  // days to keep deleted entries in the store's trash; 0 keeps them indefinitely
     private long long fetched = 0LL;  // bytes downloaded since content was last given back
     private long long received = 0LL;  // bytes downloaded since the engine started
     private long long queuedBytes = 0LL;  // what the pinned files in `wanted` lacked when they were listed
     private long long arrivedBytes = 0LL;  // how much of that has come
     private string told = "";  // what the progress file last said
     private long long evictDue = 0LL;
+    private long long trashDue = 0LL;
+    private long long trashClock = 0LL;
     private string waitingFor = "";  // what was last said about volumes that are not here
     private bool behind = false;  // more of the change feed is waiting to be read
     private string crowded = "";  // the file last said to have no room on its disk, so that it is said once
@@ -452,6 +455,12 @@ class Engine {
         return f"{given} files, {bytes} bytes";
     }
 
+    private void emptyTrash() {
+        if (self.trashDays <= 0) { return; }
+        int gone = self.store.emptyTrash(self.trashDays, self.uploader.pendingRemovals());
+        if (gone > 0) { Console.error(f"drive: emptied {gone} expired {gone == 1 ? "entry" : "entries"} from the trash"); }
+    }
+
     // Whether a file's contents can be had now: "ok", or "offline" when the Drive cannot be reached.
     public string admit(string id, int process) {
         if (self.online) { return "ok"; }
@@ -655,6 +664,7 @@ class Engine {
             if (!path.isEmpty()) { lines.push("current " + self.store.logical(path)); }
         }
         lines.push("store " + self.store.tree());
+        for home in self.store.attachedHomes() { lines.push("trash " + home + "/trash"); }
         lines.push(f"limits {self.cacheBytes} {self.freeFloor}");
         for pin in self.pins.sorted() { lines.push(f"pin {self.store.unavailable(pin) ? "away" : "here"} {self.store.real(pin)}\t{pin}"); }
         return Strings.join(lines, "\n") + "\n";
@@ -753,6 +763,7 @@ class Engine {
             if (self.store.attend()) {  // a volume came or went
                 self.wantAll();
                 self.due = 0LL;
+                self.trashDue = 0LL;
             }
             // The feed is not read while a file is on its way: the Drive may tell of that very file before its
             // sending has been written down here, and it would be taken for a stranger of the same name.
@@ -798,6 +809,12 @@ class Engine {
             if (MonotonicClock.milliseconds() >= self.evictDue) {
                 self.evict(false);
                 self.evictDue = MonotonicClock.milliseconds() + 30000LL;
+            }
+            long long wall = StorePaths.nowSeconds();
+            if (MonotonicClock.milliseconds() >= self.trashDue || wall - self.trashClock >= 3600LL || self.trashClock - wall >= 3600LL) {
+                self.emptyTrash();
+                self.trashDue = MonotonicClock.milliseconds() + 300000LL;
+                self.trashClock = wall;
             }
         }
     }

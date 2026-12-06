@@ -168,6 +168,7 @@ class Drive {
         engine.several = options.option("--several", "8").toInt();
         engine.cacheBytes = options.option("--cache-bytes", "0").toLong();
         engine.freeFloor = options.option("--free-floor", "0").toLong();
+        engine.trashDays = options.option("--trash-days", "30").toInt();
         engine.uploader.machine = options.option("--machine", Drive.machine());
         for pattern in options.values("--ignore") { engine.uploader.ignored.push(pattern); }
         engine.uploader.quietSeconds = options.option("--quiet", "5").toInt();
@@ -308,6 +309,7 @@ class Drive {
                 string held = f"{DriveCount.words(pin.files)} files, {DriveSize.words(pin.onDisk)} here of {DriveSize.words(pin.inDrive)}";
                 Console.log(f"{pin.path}: {pin.here ? held : "its volume is not attached"}");
             }
+            Console.log(f"trash: {DriveCount.words(progress.trashFiles)} {progress.trashFiles == 1 ? "file" : "files"}, {DriveSize.words(progress.trashBytes)}");
             return;
         }
         string part = DriveUsage.file() + ".part";

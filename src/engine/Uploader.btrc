@@ -73,6 +73,12 @@ class Uploader {
 
     public int waiting() { return self.paths.length + self.later.length + self.removals.length; }
 
+    public Map<string, bool> pendingRemovals() {  // ids deleted here that still wait in trash/
+        Map<string, bool> held = {};
+        for id in self.removals { held.put(id, true); }
+        return held;
+    }
+
     // What was deleted here and is still on the Drive while the brake holds; each is kept in the trash until it goes.
     public Vector<HeldEntry> heldEntries() {
         Vector<HeldEntry> entries = [];

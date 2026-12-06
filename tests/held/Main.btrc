@@ -164,11 +164,36 @@ class HeldScenario {
         self.machine.waitUntil(f"! test -e {self.mount}/After");
     }
 
+    private void trashExpiry() {
+        print("Old trash is emptied after its days pass, but held deletions stay however old");
+        self.machine.succeed(f"printf 'aged content\\n' > {self.mount}/aged.txt && touch -m -d '2020-01-01' {self.mount}/aged.txt");
+        self.machine.waitUntil(f"test -n \"$(getfattr --absolute-names -n user.drive.id --only-values {self.drive.store}/tree/aged.txt 2>/dev/null)\" && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        string agedId = self.drive.id("aged.txt");
+        self.machine.succeed(f"rm {self.mount}/aged.txt");
+        self.machine.waitUntil(f"test -e {self.drive.store}/trash/{agedId} && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        self.machine.succeed("sleep 2");
+        Check.equal(self.machine.succeed(f"test -e {self.drive.store}/trash/{agedId} && echo yes || echo no").trim(), "yes", "a freshly trashed file with a 2020 mtime is not removed early");
+        string beforeUsage = self.drive.drive("usage");
+        Check.that(beforeUsage.contains("trash: ") && !beforeUsage.contains("trash: 0 files, 0 bytes"), f"drive usage reports what the trash holds: {beforeUsage}");
+
+        self.drive.freeze(true);
+        self.machine.succeed(f"rm {self.mount}/Untouched/*.sav");
+        self.drive.freeze(false);
+        self.waits("  here");
+        self.machine.succeed("date -s '+31 days'");
+        self.machine.waitUntil(f"! test -e {self.drive.store}/trash/{agedId}", 30);
+        Check.that(self.held().contains("Untouched/Untouched-3.sav") && self.held().contains("5 waiting"), "held deletions are never removed from trash, however old");
+        string restored = self.drive.drive("keep");
+        Check.that(restored.contains("5 entries are coming back"), f"drive keep still brings the 31-day-old held deletions back: {restored}");
+        self.machine.waitUntil(f"test \"$(ls {self.mount}/Untouched | wc -l)\" = 5");
+    }
+
     public void check() {
         self.prepare();
         self.acrossRestart();
         self.acrossReboot();
         self.yesCoversOnlyHeld();
+        self.trashExpiry();
     }
 }
 

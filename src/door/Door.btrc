@@ -291,7 +291,12 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
         string kept = f"{trash}/{id}";
         for (int number = 2; FileSystem.exists(kept); number++) { kept = f"{trash}/{id}.{number}"; }
         self.note("removed", id);
-        return StorePaths.rename(real, kept);
+        if (!StorePaths.rename(real, kept)) { return false; }
+        if (target != null && !target.setAttribute("trashed", f"{StorePaths.nowSeconds()}")) {
+            if (!FileSystem.isDir(kept)) { StorePaths.ownerWritable(kept); }
+            target.setAttribute("trashed", f"{StorePaths.nowSeconds()}");
+        }
+        return true;
     }
 
     public void remove(UserspaceDoneReply reply, long parent, string name) {

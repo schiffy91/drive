@@ -93,10 +93,26 @@ class PlacedHeldScenario {
         Check.that(self.held().contains("No deletions are waiting"), "and nothing is held any more");
     }
 
+    private void placedTrashExpiry() {
+        print("Expired trash on an attached placed volume is emptied too");
+        Check.that(self.machine.succeed("ls /sd/drive/trash | wc -l").trim().toInt() > 0, "the placed volume's trash holds earlier deletions");
+        string beforeUsage = self.drive.drive("usage");
+        Check.that(beforeUsage.contains("trash: ") && !beforeUsage.contains("trash: 0 files, 0 bytes"), f"drive usage counts trash on the placed volume: {beforeUsage}");
+        self.machine.succeed("date -s '+31 days'");
+        self.machine.waitUntil("test \"$(ls /sd/drive/trash | wc -l)\" = 0", 30);
+        Check.that(self.drive.drive("usage").contains("trash: 0 files, 0 bytes"), f"drive usage shows the trash is empty: {self.drive.drive("usage")}");
+        string stayed = self.machine.succeed("getfattr --absolute-names -n user.drive.id --only-values /sd/drive/tree/Stays/Stays-1.sav").trim();
+        self.machine.succeed(f"rm {self.library}/Stays/Stays-1.sav");
+        self.machine.waitUntil(f"test -e /sd/drive/trash/{stayed} && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
+        self.machine.succeed("sleep 2");
+        Check.equal(self.machine.succeed(f"test -e /sd/drive/trash/{stayed} && echo yes || echo no").trim(), "yes", "a newly trashed file on the volume stays");
+    }
+
     public void check() {
         self.prepare();
         self.kept();
         self.letThrough();
+        self.placedTrashExpiry();
     }
 }
 
