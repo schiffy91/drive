@@ -102,6 +102,32 @@ class PinningScenario {
         Check.that(ranged <= 3, f"and at most the refused one was asked for again by itself ({ranged} by range)");
     }
 
+    private void retryFailedDownload() {
+        print("A pinned file whose download failed is tried again without a restart, without holding up the rest");
+        string enginePid = self.machine.succeed("systemctl show -p MainPID --value drive-engine.service").trim();
+        self.drive.drive("pause");
+        string retry = self.drive.folder(self.drive.id("Pinned"), "Retry");
+        self.drive.put(retry, "flaky.bin", "p1");
+        self.drive.put(retry, "behind.bin", "p2");
+        self.machine.waitUntil(f"test -e {self.mount}/Pinned/Retry/behind.bin");
+        string flakyId = self.drive.id("Pinned/Retry/flaky.bin");
+        self.drive.control("refuse?on=download&target=flaky.bin&status=403");
+        self.drive.drive("unpause");
+        self.machine.waitUntil(f"test \"$(getfattr --absolute-names -n user.drive.state --only-values {self.drive.store}/tree/Pinned/Retry/behind.bin)\" = local");
+        self.machine.succeed(f"cmp {self.mount}/Pinned/Retry/behind.bin {self.drive.source}/p2");
+        self.machine.waitUntil(f"journalctl -u drive-engine.service --no-pager | grep -q 'fetching {flakyId}: The fake refused this request (HTTP 403)'");
+        Check.equal(self.drive.state("Pinned/Retry/flaky.bin"), "cloud", "the failed file is still not downloaded");
+        Check.that(self.drive.drive("status").contains(" 1 to download"), f"drive status counts it as still to download: {self.drive.drive("status")}");
+        Check.that(self.drive.drive("progress").contains("download 1 "), f"and the progress file counts it too: {self.drive.drive("progress")}");
+        self.machine.succeed("sleep 7");  // past the first 5s pause: retried once, still refused, logged only once
+        Check.equal(self.machine.succeed(f"journalctl -u drive-engine.service --no-pager | grep -c 'fetching {flakyId}: The fake refused this request' || true").trim(), "1", "the failure is said once in the log, not at every try");
+
+        self.drive.control("refuse?count=0");
+        self.machine.waitUntil(f"test \"$(getfattr --absolute-names -n user.drive.state --only-values {self.drive.store}/tree/Pinned/Retry/flaky.bin)\" = local && drive status --runtime {self.drive.runtime} | grep -q ' 0 to download'", 60);
+        self.machine.succeed(f"cmp {self.mount}/Pinned/Retry/flaky.bin {self.drive.source}/p1");
+        Check.equal(self.machine.succeed("systemctl show -p MainPID --value drive-engine.service").trim(), enginePid, "the failed file arrived once served, without a restart of the engine");
+    }
+
     private void givenBack() {
         print("Content outside pinned folders is given back, oldest first, never a file that is open");
         string tree = self.drive.store + "/tree";
@@ -193,6 +219,7 @@ class PinningScenario {
         self.prepare();
         self.pinned();
         self.together();
+        self.retryFailedDownload();
         self.givenBack();
         self.adopted();
         self.verified();

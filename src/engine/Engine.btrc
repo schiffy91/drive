@@ -67,6 +67,11 @@ class Engine {
     private string crowded = "";  // the file last said to have no room on its disk, so that it is said once
     private bool cramped = false;  // the pinned folders are waiting for room on their disk
     private long long roomDue = 0LL;  // when a full disk is looked at again
+    public int downloadRetrySeconds = 5;  // initial pause before trying a failed pinned download again; doubles each time
+    private Map<string, long long> downloadDue = {};  // id -> monotonic ms before which a failed pinned download waits
+    private Map<string, int> downloadStrikes = {};  // id -> consecutive failed download attempts
+    private Map<string, string> downloadFailed = {};  // id -> last logged error, so it is said once
+    private string lastFetchError = "";  // reason of the latest failed or broken fetch
 
     public Engine(DriveApi api, Store store, string socket) {
         self.api = api;
@@ -86,9 +91,12 @@ class Engine {
 
     private string failed(string id) {
         DriveError? failure = self.api.failure;
-        Console.error(f"drive: fetching {id}: {failure == null ? "no reason given" : failure.describe()}");
-        if (failure != null && failure.transient()) { self.online = false; }
-        return failure != null && failure.transient() ? "offline" : "error";
+        string reason = failure == null ? "no reason given" : failure.describe();
+        self.lastFetchError = reason;
+        if (self.downloadFailed.getOrDefault(id, "") != reason) { Console.error(f"drive: fetching {id}: {reason}"); }
+        bool disconnected = failure != null && (failure.transient() || failure.kind == DRIVE_UNAUTHORIZED);
+        if (disconnected) { self.online = false; }
+        return disconnected ? "offline" : "error";
     }
 
     // The Drive answers, and what it says is that this machine's sign-in is no longer accepted. Waiting does not
@@ -99,7 +107,8 @@ class Engine {
     }
 
     private string broken(string id, string what) {
-        Console.error(f"drive: fetching {id}: {what}");
+        self.lastFetchError = what;
+        if (self.downloadFailed.getOrDefault(id, "") != what) { Console.error(f"drive: fetching {id}: {what}"); }
         return "error";
     }
 
@@ -179,13 +188,15 @@ class Engine {
         Vector<string> parts = [];
         Vector<long long> sizes = [];
         for (int index = 0; index < self.wanted.length && ids.length < self.several; index++) {
-            StoreFile? file = self.store.file(self.wanted.get(index));
+            string id = self.wanted.get(index);
+            if (!self.downloadReady(id)) { break; }
+            StoreFile? file = self.store.file(id);
             if (file == null) { break; }
             long long size = file.size();
             bool whole = file.attribute("state") == "cloud" && size > 0LL && size <= self.small && file.firstMissing(0LL) == 0LL && file.firstPresent(0LL) >= size;
             file.close();
             if (!whole) { break; }
-            ids.push(self.wanted.get(index));
+            ids.push(id);
             parts.push(self.store.temporary(f"several-{ids.length}"));
             sizes.push(size);
         }
@@ -205,9 +216,10 @@ class Engine {
             for part in parts { StorePaths.remove(part); }
             return 0;
         }
-        for (int index = 0; index < ids.length; index++) {  // in the queue's order: each one is the head when it is dealt with
+        for (int index = 0; index < ids.length; index++) {
             string id = ids.get(index);
             long long before = self.received;
+            string outcome = "ok";
             if (arrived.get(index)) {
                 StoreFile? opened = self.store.file(id, true);
                 StoreFile? fetched = StoreFile.open(parts.get(index));
@@ -217,15 +229,20 @@ class Engine {
                         opened.setModified(modified);  // the Drive's time, not the time of the download
                         self.fetched += sizes.get(index);
                         self.received += sizes.get(index);
-                        self.finished(id, opened);
-                    } else { self.broken(id, "what was fetched could not be stored"); }
+                        outcome = self.finished(id, opened);
+                    } else { outcome = self.broken(id, "what was fetched could not be stored"); }
                 }
             } else {
-                self.fetch(id, 0LL, sizes.get(index));  // by itself and all of it, so that what went wrong is said
+                outcome = self.fetch(id, 0LL, sizes.get(index));  // by itself and all of it, so that what went wrong is said
             }
             StorePaths.remove(parts.get(index));
             self.arrivedBytes += self.received - before;
-            self.taken();
+            if (self.whole(id)) { self.takenId(id); }
+            else if (outcome == "error") { self.deferDownload(id); }
+            else if (outcome == "full") {
+                self.cramped = true;
+                self.roomDue = MonotonicClock.milliseconds() + (long long)self.followSeconds * 1000LL;
+            }
         }
         return came;
     }
@@ -263,8 +280,45 @@ class Engine {
         self.queuedBytes += file.lacking();
     }
 
-    private void taken() {  // the first wanted file is done with; with the last one the count starts over
-        self.wanted.remove(0);
+    private bool downloadReady(string id) { return !self.downloadDue.has(id) || MonotonicClock.milliseconds() >= self.downloadDue.get(id); }
+
+    private bool hasReadyDownload() {
+        for id in self.wanted {
+            if (self.downloadReady(id)) { return true; }
+        }
+        return false;
+    }
+
+    private void clearDownloadFailure(string id) {
+        self.downloadDue.remove(id);
+        self.downloadStrikes.remove(id);
+        self.downloadFailed.remove(id);
+    }
+
+    private void deferDownload(string id) {  // try again after a growing pause, behind the files that have not failed
+        int strikes = self.downloadStrikes.getOrDefault(id, 0);
+        int shift = strikes < 7 ? strikes : 7;
+        long long pause = (long long)self.downloadRetrySeconds * 1000LL << shift;
+        if (pause > 300000LL) { pause = 300000LL; }
+        self.downloadStrikes.put(id, strikes + 1);
+        self.downloadDue.put(id, MonotonicClock.milliseconds() + pause);
+        if (!self.lastFetchError.isEmpty()) { self.downloadFailed.put(id, self.lastFetchError); }
+        self.wanted.removeAll(id);
+        self.wanted.push(id);
+    }
+
+    private void advanceReady() {  // bring the first file ready to try to the front of the queue
+        for (int checked = 0; checked < self.wanted.length; checked++) {
+            if (self.downloadReady(self.wanted.get(0))) { return; }
+            string id = self.wanted.get(0);
+            self.wanted.remove(0);
+            self.wanted.push(id);
+        }
+    }
+
+    private void takenId(string id) {  // this wanted file is done with; with the last one the count starts over
+        self.clearDownloadFailure(id);
+        self.wanted.removeAll(id);
         if (self.wanted.length > 0) { return; }
         self.queuedBytes = 0LL;
         self.arrivedBytes = 0LL;
@@ -281,6 +335,9 @@ class Engine {
     // Everything in the pinned folders that is not downloaded.
     private void wantAll() {
         self.wanted.clear();
+        self.downloadDue.clear();
+        self.downloadStrikes.clear();
+        self.downloadFailed.clear();
         self.queuedBytes = 0LL;
         self.arrivedBytes = 0LL;
         self.store.fresh.clear();
@@ -293,7 +350,11 @@ class Engine {
     private void wantFresh() {
         for id in self.store.fresh {
             string path = self.store.filePath(id);
-            if (path.isEmpty() || !self.pinned(self.store.logical(path)) || self.wanted.contains(id)) { continue; }
+            if (path.isEmpty() || !self.pinned(self.store.logical(path))) { continue; }
+            if (self.wanted.contains(id)) {
+                self.clearDownloadFailure(id);  // changed on the Drive: try again now
+                continue;
+            }
             StoreFile? file = self.store.file(id);
             if (file == null) { continue; }
             self.queue(id, file);
@@ -304,12 +365,13 @@ class Engine {
 
     // Fetch a piece of the next pinned file. False when there is nothing to do or the Drive cannot be reached.
     private bool download() {
-        while (self.wanted.length > 0) {
+        while (self.wanted.length > 0 && self.hasReadyDownload()) {
+            self.advanceReady();
             if (self.several > 1 && self.together() > 0) { return true; }
             string id = self.wanted.get(0);
             StoreFile? file = self.store.file(id);
             if (file == null || file.attribute("state") != "cloud") {
-                self.taken();
+                self.takenId(id);
                 continue;
             }
             long long missing = file.firstMissing(0LL);
@@ -320,7 +382,8 @@ class Engine {
             self.cramped = outcome == "full";  // it stays first in the queue, and the disk is looked at again when the feed is next read
             if (self.cramped) { self.roomDue = MonotonicClock.milliseconds() + (long long)self.followSeconds * 1000LL; }
             else { self.crowded = ""; }
-            if (outcome == "error" || self.whole(id)) { self.taken(); }  // a failure is said in the log; tried again when it next changes or the engine starts
+            if (self.whole(id)) { self.takenId(id); }
+            else if (outcome == "error") { self.deferDownload(id); }
             return outcome == "ok";
         }
         return false;
@@ -644,7 +707,7 @@ class Engine {
                 self.due = self.behind ? 0LL : MonotonicClock.milliseconds() + pause;
             }
             long long wait = self.due - MonotonicClock.milliseconds();
-            bool busy = self.online && !self.paused && self.wanted.length > 0 && MonotonicClock.milliseconds() >= self.roomDue;  // pinned files to fetch: only look, do not wait
+            bool busy = self.online && !self.paused && self.hasReadyDownload() && MonotonicClock.milliseconds() >= self.roomDue;  // pinned files to fetch: only look, do not wait
             // While a file is on its way the engine looks ten times a second whether it has arrived, and answers the mount and commands in between.
             int ready = Channel.wait(door == null ? -1 : door.handle(), listener.handle(), -1, busy || (self.online && self.uploader.unfinished) ? 0 : self.uploader.sending() ? 100 : door == null ? 500 : wait < 0LL ? 0 : wait > 1000LL ? 1000 : (int)wait);
             if ((ready & 1) != 0 && door != null) {
