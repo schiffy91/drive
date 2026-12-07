@@ -3,6 +3,7 @@ manifest-version = 1
 [package]
 name = "nixos_drive"
 exports = [
+	"ask.AskDialog",
 	"auth.Login",
 	"engine.Mirror",
 	"engine.Planner",
@@ -11,6 +12,9 @@ exports = [
 	"remote.DriveFile",
 	"remote.Timestamp",
 	"remote.Transport",
+	"status.Held",
+	"status.Progress",
+	"status.StatusWindow",
 	"store.Store",
 	"store.StoreFile"
 ]

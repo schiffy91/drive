@@ -1,0 +1,390 @@
+import Library.Core.Math;
+import Library.Interop.Callback;
+import Library.Media.Image;
+import Library.UI.Native;
+import Library.UI.Native.IButton;
+import Library.UI.Native.ILabel;
+import Library.UI.Native.IPanel;
+import Library.UI.Native.IView;
+
+// Dark-studio visual tokens shared by the Drive status window and permission alert.
+class StudioColors {
+	class RGBA base() { return RGBA(30, 30, 30, 255); }  // #1E1E1E
+
+	class RGBA card() { return RGBA(38, 38, 41, 255); }  // #262629
+
+	class RGBA cardDimmed() { return RGBA(34, 34, 37, 255); }  // #222225
+
+	class RGBA cardBorder() { return RGBA(56, 56, 58, 255); }  // #38383A
+
+	class RGBA cardBorderDimmed() { return RGBA(46, 46, 49, 255); }  // #2E2E31
+
+	class RGBA zebraRow() { return RGBA(43, 43, 47, 255); }  // #2B2B2F
+
+	class RGBA rowHover() { return RGBA(50, 50, 56, 255); }  // #323238
+
+	class RGBA tableHeader() { return RGBA(45, 45, 49, 255); }  // #2D2D31
+
+	class RGBA cardFooter() { return RGBA(42, 42, 46, 255); }  // #2A2A2E
+
+	class RGBA divider() { return RGBA(50, 50, 53, 255); }  // #323235
+
+	class RGBA track() { return RGBA(58, 58, 60, 255); }  // #3A3A3C
+
+	class RGBA scrollThumb() { return RGBA(96, 96, 102, 255); }  // #606066
+
+	class RGBA scrollTrack() { return RGBA(34, 34, 37, 255); }  // #222225
+
+	// Semantic status accents.
+	class RGBA green() { return RGBA(48, 209, 88, 255); }  // #30D158
+
+	class RGBA greenPillBg() { return RGBA(28, 54, 36, 255); }
+
+	class RGBA greenPillBorder() { return RGBA(44, 110, 62, 255); }
+
+	class RGBA blue() { return RGBA(10, 132, 255, 255); }  // #0A84FF
+
+	class RGBA blueHover() { return RGBA(38, 148, 255, 255); }
+
+	class RGBA bluePressed() { return RGBA(0, 108, 224, 255); }
+
+	class RGBA blueBorder() { return RGBA(52, 154, 255, 255); }
+
+	class RGBA bluePillBg() { return RGBA(22, 44, 70, 255); }
+
+	class RGBA bluePillBorder() { return RGBA(38, 92, 156, 255); }
+
+	class RGBA amber() { return RGBA(255, 159, 10, 255); }  // #FF9F0A
+
+	class RGBA amberPillBg() { return RGBA(62, 46, 20, 255); }
+
+	class RGBA amberPillBorder() { return RGBA(136, 92, 24, 255); }
+
+	class RGBA red() { return RGBA(255, 69, 58, 255); }  // #FF453A
+
+	class RGBA redButton() { return RGBA(214, 54, 46, 255); }  // #D6362E (high AA contrast with white text)
+
+	class RGBA redButtonHover() { return RGBA(230, 68, 60, 255); }
+
+	class RGBA redButtonPressed() { return RGBA(182, 40, 33, 255); }
+
+	class RGBA redButtonBorder() { return RGBA(236, 86, 78, 255); }
+
+	class RGBA redPillBg() { return RGBA(60, 28, 27, 255); }
+
+	class RGBA redPillBorder() { return RGBA(128, 50, 48, 255); }
+
+	class RGBA redBannerBg() { return RGBA(46, 30, 30, 255); }
+
+	class RGBA redBannerBorder() { return RGBA(107, 45, 43, 255); }
+
+	class RGBA muted() { return RGBA(142, 142, 147, 255); }  // #8E8E93
+
+	class RGBA pausedBar() { return RGBA(99, 99, 102, 255); }  // #636366
+
+	class RGBA mutedPillBg() { return RGBA(48, 48, 52, 255); }
+
+	class RGBA mutedPillBorder() { return RGBA(72, 72, 78, 255); }
+
+	class RGBA secondaryFill() { return RGBA(58, 58, 62, 255); }  // #3A3A3E
+
+	class RGBA secondaryHover() { return RGBA(72, 72, 77, 255); }
+
+	class RGBA secondaryPressed() { return RGBA(48, 48, 52, 255); }
+
+	class RGBA secondaryBorder() { return RGBA(82, 82, 88, 255); }
+
+	class RGBA disabledFill() { return RGBA(42, 42, 45, 255); }
+
+	class RGBA disabledBorder() { return RGBA(54, 54, 58, 255); }
+
+	class RGBA iconRest() { return RGBA(46, 46, 51, 255); }
+
+	class RGBA iconHover() { return RGBA(64, 64, 70, 255); }
+
+	class RGBA iconPressed() { return RGBA(54, 54, 60, 255); }
+}
+
+// A 1 px hairline-bordered rounded card surface.
+class BorderedCard {
+	private IPanel _outer;
+	private IPanel _inner;
+
+	public BorderedCard(RGBA border, RGBA fill, double radius = 8.0) {
+		self._outer = GUI.createPanel(border, radius);
+		self._outer.setDarkAppearance(true);
+		self._inner = GUI.createPanel(fill, Math.maxDouble(0.0, radius - 1.0));
+		self._inner.setDarkAppearance(true);
+		self._outer.attach(self._inner);
+	}
+
+	public IPanel outer() { return self._outer; }
+
+	public IPanel inner() { return self._inner; }
+
+	public void setColors(RGBA border, RGBA fill) {
+		self._outer.setFill(border);
+		self._inner.setFill(fill);
+	}
+
+	public void setVisible(bool visible) { self._outer.setVisible(visible); }
+
+	public void arrange(double x, double y, double width, double height) {
+		double w = Math.maxDouble(2.0, width);
+		double h = Math.maxDouble(2.0, height);
+		self._outer.arrange(x, y, w, h);
+		self._inner.arrange(1.0, 1.0, Math.maxDouble(0.0, w - 2.0), Math.maxDouble(0.0, h - 2.0));
+	}
+}
+
+// Compact rounded status pill with a 1 px tinted border and centered label.
+class StatusPill {
+	private BorderedCard _card;
+	private ILabel _label;
+	private double _fontSize;
+
+	public StatusPill(string text, RGBA border, RGBA fill, double fontSize = 11.0, double radius = 10.0) {
+		self._fontSize = fontSize;
+		self._card = BorderedCard(border, fill, radius);
+		self._label = GUI.createLabel(text);
+		self._label.setFont(fontSize, true);
+		self._label.setCentered(true);
+		self._card.inner().attach(self._label);
+	}
+
+	public IView view() { return self._card.outer(); }
+
+	public void setBadge(string text, RGBA border, RGBA fill, bool secondary = false) {
+		self._card.setColors(border, fill);
+		self._label.setText(text);
+		self._label.setSecondary(secondary);
+	}
+
+	public void setVisible(bool visible) { self._card.setVisible(visible); }
+
+	public double fittingWidth(double padX = 9.0, double minWidth = 44.0) { return Math.maxDouble(minWidth, Math.ceilDouble(self._label.fittingWidth()) + padX * 2.0); }
+
+	public void arrange(double x, double y, double width, double height) {
+		self._card.arrange(x, y, width, height);
+		double innerW = Math.maxDouble(0.0, width - 2.0);
+		double innerH = Math.maxDouble(0.0, height - 2.0);
+		double lh = Math.minDouble(innerH, Math.maxDouble(13.0, Math.ceilDouble(self._label.fittingHeight())));
+		double ly = Math.floorDouble((innerH - lh) / 2.0);
+		self._label.arrange(0.0, ly, innerW, lh);
+	}
+}
+
+enum ActionButtonStyle {
+	ACTION_BUTTON_PRIMARY,
+	ACTION_BUTTON_DESTRUCTIVE,
+	ACTION_BUTTON_SECONDARY,
+	ACTION_BUTTON_ICON
+};
+
+class ActionButtonHover implements IViewPointerHandler {
+	private ActionButton _owner;
+
+	public ActionButtonHover(ActionButton owner) { self._owner = owner; }
+
+	public bool pointer(AppPointerEvent event) {
+		if (event.action == APP_POINTER_ENTERED) { self._owner.setPointerState(true, false); }
+		else if (event.action == APP_POINTER_EXITED || event.action == APP_POINTER_CANCELLED) { self._owner.setPointerState(false, false); }
+		else if (event.action == APP_POINTER_PRESSED) { self._owner.setPointerState(true, true); }
+		else if (event.action == APP_POINTER_RELEASED) { self._owner.setPointerState(true, false); }
+		return false;  // preserve native button tracking and activation
+	}
+}
+
+// Native-tracked button with dark-studio visual styling, hover/press feedback, cursor and tooltip.
+class ActionButton {
+	private ActionButtonStyle _style;
+	private IPanel _outer;
+	private IPanel? _inner = null;
+	private ILabel? _label = null;
+	private IButton _button;
+	private bool _enabled = true;
+	private bool _hovered = false;
+	private bool _pressed = false;
+	private double _fontSize = 13.0;
+	private double _minWidth = 76.0;
+	private double _padX = 14.0;
+	private bool _hoverBound = false;
+
+	public ActionButton(string title, string toolTip, ActionButtonStyle style, double fontSize = 13.0, double minWidth = 76.0, double padX = 14.0) {
+		self._style = style;
+		self._fontSize = fontSize;
+		self._minWidth = minWidth;
+		self._padX = padX;
+		self._outer = GUI.createPanel(StudioColors.secondaryBorder(), 6.0);
+		self._outer.setDarkAppearance(true);
+		self._button = GUI.createButton(title);
+		self._button.setBordered(false);
+		self._button.setToolTip(toolTip);
+		self._button.setCursor(VIEW_CURSOR_POINTER);
+		if (style == ACTION_BUTTON_ICON) {
+			self._button.setTitle("");
+			self._button.setSystemSymbol(title);
+			self._outer.attach(self._button);
+		} else {
+			IPanel inner = GUI.createPanel(StudioColors.secondaryFill(), 5.0);
+			inner.setDarkAppearance(true);
+			ILabel label = GUI.createLabel(title);
+			label.setFont(fontSize, style == ACTION_BUTTON_PRIMARY || style == ACTION_BUTTON_DESTRUCTIVE);
+			label.setCentered(true);
+			inner.attach(label);
+			self._button.setTransparent(true);
+			inner.attach(self._button);
+			self._outer.attach(inner);
+			self._inner = inner;
+			self._label = label;
+		}
+		self.applyVisual();
+	}
+
+	// Must be called after this button's view is attached inside a window.
+	public void bindHover(CallbackScope scope) {
+		if (self._hoverBound) { return; }
+		self._hoverBound = true;
+		self._button.onPointer(ActionButtonHover(self), scope);
+	}
+
+	public IView view() { return self._outer; }
+
+	public IButton button() { return self._button; }
+
+	public void setTitle(string title) {
+		self._button.setTitle(title);
+		ILabel? label = self._label;
+		if (label != null) { label.setText(title); }
+	}
+
+	public void setToolTip(string text) { self._button.setToolTip(text); }
+
+	public void setStyle(ActionButtonStyle style) {
+		self._style = style;
+		ILabel? label = self._label;
+		if (label != null) { label.setFont(self._fontSize, style == ACTION_BUTTON_PRIMARY || style == ACTION_BUTTON_DESTRUCTIVE); }
+		self.applyVisual();
+	}
+
+	public void setEnabled(bool enabled) {
+		self._enabled = enabled;
+		self._button.setEnabled(enabled);
+		self._button.setCursor(enabled ? VIEW_CURSOR_POINTER : VIEW_CURSOR_DEFAULT);
+		if (!enabled) {
+			self._hovered = false;
+			self._pressed = false;
+		}
+		ILabel? label = self._label;
+		if (label != null) { label.setSecondary(!enabled); }
+		self.applyVisual();
+	}
+
+	public void setVisible(bool visible) { self._outer.setVisible(visible); }
+
+	public void setPointerState(bool hovered, bool pressed) {
+		if (!self._enabled) { return; }
+		if (self._hovered == hovered && self._pressed == pressed) { return; }
+		self._hovered = hovered;
+		self._pressed = pressed;
+		self.applyVisual();
+	}
+
+	private void applyVisual() {
+		if (self._style == ACTION_BUTTON_ICON) {
+			if (!self._enabled) { self._outer.setFill(StudioColors.card()); }
+			else if (self._pressed) { self._outer.setFill(StudioColors.iconPressed()); }
+			else if (self._hovered) { self._outer.setFill(StudioColors.iconHover()); }
+			else { self._outer.setFill(StudioColors.iconRest()); }
+			return;
+		}
+		IPanel? inner = self._inner;
+		if (inner == null) { return; }
+		if (!self._enabled) {
+			self._outer.setFill(StudioColors.disabledBorder());
+			inner.setFill(StudioColors.disabledFill());
+			return;
+		}
+		if (self._style == ACTION_BUTTON_PRIMARY) {
+			self._outer.setFill(StudioColors.blueBorder());
+			inner.setFill(self._pressed ? StudioColors.bluePressed() : self._hovered ? StudioColors.blueHover() : StudioColors.blue());
+		} else if (self._style == ACTION_BUTTON_DESTRUCTIVE) {
+			self._outer.setFill(StudioColors.redButtonBorder());
+			inner.setFill(self._pressed ? StudioColors.redButtonPressed() : self._hovered ? StudioColors.redButtonHover() : StudioColors.redButton());
+		} else {
+			self._outer.setFill(StudioColors.secondaryBorder());
+			inner.setFill(self._pressed ? StudioColors.secondaryPressed() : self._hovered ? StudioColors.secondaryHover() : StudioColors.secondaryFill());
+		}
+	}
+
+	public double fittingWidth() {
+		if (self._style == ACTION_BUTTON_ICON) { return 28.0; }
+		ILabel? label = self._label;
+		double textW = label == null ? 0.0 : Math.ceilDouble(label.fittingWidth());
+		return Math.maxDouble(self._minWidth, textW + self._padX * 2.0);
+	}
+
+	public void arrange(double x, double y, double width, double height) {
+		double w = Math.maxDouble(20.0, width);
+		double h = Math.maxDouble(20.0, height);
+		self._outer.arrange(x, y, w, h);
+		if (self._style == ACTION_BUTTON_ICON) {
+			self._button.arrange(0.0, 0.0, w, h);
+			return;
+		}
+		IPanel? inner = self._inner;
+		ILabel? label = self._label;
+		double innerW = Math.maxDouble(0.0, w - 2.0);
+		double innerH = Math.maxDouble(0.0, h - 2.0);
+		if (inner != null) { inner.arrange(1.0, 1.0, innerW, innerH); }
+		if (label != null) {
+			double lh = Math.minDouble(innerH, Math.maxDouble(15.0, Math.ceilDouble(label.fittingHeight())));
+			double ly = Math.floorDouble((innerH - lh) / 2.0);
+			label.arrange(4.0, ly, Math.maxDouble(0.0, innerW - 8.0), lh);
+		}
+		self._button.arrange(0.0, 0.0, innerW, innerH);
+	}
+}
+
+// Text measurement and path-segment truncation helpers that prevent wrapping-label collapse.
+class PathFormat {
+	class double measureWrappedHeight(ILabel label, double width, double minHeight = 16.0) {
+		double safeW = Math.maxDouble(60.0, width);
+		label.arrange(0.0, 0.0, safeW, minHeight);
+		double measured = Math.ceilDouble(label.fittingHeight());
+		return Math.maxDouble(minHeight, measured);
+	}
+
+	// Path-segment middle truncation keeping parent folder and full filename intact where possible.
+	class string middleTruncate(string path, int maxChars) {
+		if (maxChars < 12) { maxChars = 12; }
+		if (path.length <= maxChars) { return path; }
+		bool trailingSlash = path.endsWith("/");
+		string clean = trailingSlash && path.length > 1 ? path.substring(0, path.length - 1) : path;
+		Vector<string> parts = Strings.split(clean, "/");
+		if (parts.length <= 1) {
+			return PathFormat.middleChars(path, maxChars);
+		}
+		string suffix = trailingSlash ? "/" : "";
+		string leaf = parts.get(parts.length - 1) + suffix;
+		if (parts.length >= 2) {
+			string parentLeaf = parts.get(parts.length - 2) + "/" + leaf;
+			string first = parts.get(0);
+			string withRoot = f"{first}/\u2026/{parentLeaf}";
+			if (withRoot.length <= maxChars) { return withRoot; }
+			string withParent = f"\u2026/{parentLeaf}";
+			if (withParent.length <= maxChars) { return withParent; }
+		}
+		string onlyLeaf = f"\u2026/{leaf}";
+		if (onlyLeaf.length <= maxChars) { return onlyLeaf; }
+		return "\u2026/" + PathFormat.middleChars(leaf, maxChars - 2);
+	}
+
+	class string middleChars(string text, int maxChars) {
+		if (maxChars < 5 || text.length <= maxChars) { return text; }
+		int budget = maxChars - 1;
+		int tail = budget / 2;
+		int head = budget - tail;
+		return text.substring(0, head) + "\u2026" + text.substring(text.length - tail, tail);
+	}
+}

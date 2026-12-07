@@ -1,0 +1,240 @@
+import Library.Core.Math;
+import Library.Interop.Callback;
+import Library.Media.Image;
+import Library.System.Platform;
+import Library.UI.Native;
+import Library.UI.Native.IButton;
+import Library.UI.Native.ILabel;
+import Library.UI.Native.IPanel;
+import Library.UI.Native.IWindow;
+import Library.UI.Native.KeyChords;
+import Library.UI.Native.Menu;
+
+import ../ui/Theme.btrc;
+
+// Receives the user's permission decision ("once", "allow", "block") or dismissal.
+interface IAskResponder {
+	void decide(string decision);
+	void dismiss();
+}
+
+class AskDecisionAction implements IButtonAction {
+	private IAskResponder _responder;
+	private string _decision;
+
+	public AskDecisionAction(IAskResponder responder, string decision) {
+		self._responder = responder;
+		self._decision = decision;
+	}
+
+	public void invoke() { self._responder.decide(self._decision); }
+}
+
+class AskWindowState implements IWindowStateHandler {
+	private AskDialog _dialog;
+
+	public AskWindowState(AskDialog dialog) { self._dialog = dialog; }
+
+	public void stateChanged(WindowState state) {
+		if (state.width > 0.0 && state.height > 0.0) { self._dialog.layout(state.width, state.height); }
+	}
+}
+
+class AskMenuHandler implements IMenuHandler {
+	private IAskResponder _responder;
+
+	public AskMenuHandler(IAskResponder responder) { self._responder = responder; }
+
+	public void menuItemChosen(int id) {
+		if (id == 1) { self._responder.dismiss(); }
+	}
+}
+
+// Keyboard routing for AskDialog: Enter commits safe temporary Allow Once,
+// Escape and Primary+W dismiss without saving, and permanent actions require
+// explicit Primary+Shift chords. Bare unmodified A and D are never accepted.
+class AskKeys implements IWindowKeyHandler {
+	private IAskResponder _responder;
+	private KeyChord _closeChord;
+	private KeyChord _allowChord;
+	private KeyChord _blockChord;
+
+	public AskKeys(IAskResponder responder) {
+		self._responder = responder;
+		self._closeChord = KeyChord.parse("Primary+W");
+		self._allowChord = KeyChord.parse("Primary+Shift+A");
+		self._blockChord = KeyChord.parse("Primary+Shift+D");
+	}
+
+	public bool key(AppKeyboardEvent event) {
+		if (event.action != APP_KEY_PRESSED) { return false; }
+		var mods = event.modifiers;
+		if (event.key == APP_KEY_ENTER && !mods.shift && !mods.control && !mods.alt && !mods.command) {
+			self._responder.decide("once");
+			return true;
+		}
+		if (event.key == APP_KEY_ESCAPE && !mods.control && !mods.alt && !mods.command) {
+			self._responder.dismiss();
+			return true;
+		}
+		if (self._closeChord.matches(event)) {
+			self._responder.dismiss();
+			return true;
+		}
+		if (self._allowChord.matches(event)) {
+			self._responder.decide("allow");
+			return true;
+		}
+		if (self._blockChord.matches(event)) {
+			self._responder.decide("block");
+			return true;
+		}
+		return false;
+	}
+}
+
+// Native Apple-HIG permission alert asking whether a program may download cloud-only files.
+class AskDialog {
+	private IWindow _window;
+	private IPanel _root;
+	private BorderedCard _badgeCard;
+	private IPanel _badgeDisc;
+	private ILabel _badgeGlyph;
+	private ILabel _question;
+	private ILabel _detail;
+	private IPanel _divider;
+	private ActionButton _block;
+	private ActionButton _always;
+	private ActionButton _once;
+	private AskKeys _keys;
+	private double _lastWidth = 0.0;
+	private double _lastHeight = 0.0;
+
+	public AskDialog(string label, IAskResponder responder, CallbackScope actions, bool installMenu = true) {
+		self._window = GUI.createWindow("Download Permission", 480.0, 200.0);
+		self._window.setMinimumContentSize(440.0, 185.0);
+
+		self._root = GUI.createPanel(StudioColors.base(), 0.0);
+		self._root.setDarkAppearance(true);
+
+		self._badgeCard = BorderedCard(StudioColors.amberPillBorder(), StudioColors.amberPillBg(), 10.0);
+		self._badgeDisc = GUI.createPanel(StudioColors.amber(), 11.0);
+		self._badgeDisc.setDarkAppearance(true);
+		self._badgeGlyph = GUI.createLabel("!");
+		self._badgeGlyph.setFont(14.0, true);
+		self._badgeGlyph.setCentered(true);
+		self._badgeDisc.attach(self._badgeGlyph);
+		self._badgeCard.inner().attach(self._badgeDisc);
+		self._root.attach(self._badgeCard.outer());
+
+		self._question = GUI.createLabel(f"Allow \"{label}\" to download files from Google Drive?");
+		self._question.setFont(15.0, true);
+		self._question.setWrapping(true);
+		self._root.attach(self._question);
+
+		self._detail = GUI.createLabel("This program has opened more cloud-only files than allowed without asking. Its reads are waiting for your choice. Permanent rules can be changed anytime in drive readers.");
+		self._detail.setFont(13.0, false);
+		self._detail.setSecondary(true);
+		self._detail.setWrapping(true);
+		self._root.attach(self._detail);
+
+		self._divider = GUI.createPanel(StudioColors.divider(), 0.0);
+		self._root.attach(self._divider);
+
+		self._block = ActionButton("Block", "Block this program from downloading files permanently", ACTION_BUTTON_DESTRUCTIVE, 13.0, 78.0, 14.0);
+		self._always = ActionButton("Always Allow", "Always allow this program to download files without asking", ACTION_BUTTON_SECONDARY, 13.0, 108.0, 14.0);
+		self._once = ActionButton("Allow Once", "Allow this program to download files for this session (Enter)", ACTION_BUTTON_PRIMARY, 13.0, 100.0, 14.0);
+		self._root.attach(self._block.view());
+		self._root.attach(self._always.view());
+		self._root.attach(self._once.view());
+
+		self._window.attachRoot(self._root);
+		self._block.bindHover(actions);
+		self._always.bindHover(actions);
+		self._once.bindHover(actions);
+
+		self._block.button().onAction(AskDecisionAction(responder, "block"), actions);
+		self._always.button().onAction(AskDecisionAction(responder, "allow"), actions);
+		self._once.button().onAction(AskDecisionAction(responder, "once"), actions);
+
+		self._keys = AskKeys(responder);
+		self._window.onKey(self._keys, actions);
+		self._window.onStateChanged(AskWindowState(self), actions);
+
+		if (installMenu && GUI.hasSystemMenuBar()) {
+			var file = Menu("File").add(1, "Close Window", true, false, KeyChord.parse("Primary+W"));
+			GUI.setMenuBar(MenuBar("Google Drive").add(file), AskMenuHandler(responder), actions);
+		}
+
+		double fitHeight = self.idealHeight(480.0);
+		self._window.setContentSize(480.0, fitHeight);
+		self.layout(480.0, fitHeight);
+	}
+
+	public IWindow window() { return self._window; }
+
+	public AskKeys keyHandler() { return self._keys; }
+
+	public IButton blockButton() { return self._block.button(); }
+
+	public IButton alwaysButton() { return self._always.button(); }
+
+	public IButton onceButton() { return self._once.button(); }
+
+	public double idealHeight(double width) {
+		double pad = 20.0;
+		double badgeSize = 40.0;
+		double textX = pad + badgeSize + 16.0;
+		double textW = Math.maxDouble(180.0, width - textX - pad);
+		double qH = PathFormat.measureWrappedHeight(self._question, textW, 20.0);
+		double dH = PathFormat.measureWrappedHeight(self._detail, textW, 34.0);
+		double headerH = Math.maxDouble(badgeSize, qH + 8.0 + dH);
+		double total = pad + headerH + 16.0 + 1.0 + 16.0 + 32.0 + pad;
+		return Math.maxDouble(185.0, Math.ceilDouble(total));
+	}
+
+	public void layout(double width, double height) {
+		if (width <= 0.0 || height <= 0.0) { return; }
+		self._lastWidth = width;
+		self._lastHeight = height;
+		self._root.arrange(0.0, 0.0, width, height);
+
+		double pad = 20.0;
+		double badgeSize = 40.0;
+		self._badgeCard.arrange(pad, pad, badgeSize, badgeSize);
+		self._badgeDisc.arrange(8.0, 8.0, 22.0, 22.0);
+		double glyphH = Math.minDouble(20.0, Math.maxDouble(16.0, Math.ceilDouble(self._badgeGlyph.fittingHeight())));
+		self._badgeGlyph.arrange(0.0, Math.floorDouble((22.0 - glyphH) / 2.0), 22.0, glyphH);
+
+		double textX = pad + badgeSize + 16.0;
+		double textW = Math.maxDouble(180.0, width - textX - pad);
+		double qH = PathFormat.measureWrappedHeight(self._question, textW, 20.0);
+		double dH = PathFormat.measureWrappedHeight(self._detail, textW, 34.0);
+		self._question.arrange(textX, pad, textW, qH);
+		self._detail.arrange(textX, pad + qH + 8.0, textW, dH);
+
+		double buttonH = 32.0;
+		double buttonY = height - pad - buttonH;
+		double dividerY = buttonY - 16.0;
+		self._divider.arrange(pad, dividerY, Math.maxDouble(0.0, width - pad * 2.0), 1.0);
+
+		double blockW = self._block.fittingWidth();
+		double alwaysW = self._always.fittingWidth();
+		double onceW = self._once.fittingWidth();
+
+		self._block.arrange(pad, buttonY, blockW, buttonH);
+		double onceX = width - pad - onceW;
+		double alwaysX = onceX - 8.0 - alwaysW;
+		self._always.arrange(alwaysX, buttonY, alwaysW, buttonH);
+		self._once.arrange(onceX, buttonY, onceW, buttonH);
+	}
+
+	public void setWindowSize(double width, double height) {
+		double clampedW = Math.maxDouble(440.0, width);
+		double clampedH = Math.maxDouble(185.0, height);
+		self._window.setContentSize(clampedW, clampedH);
+		self.layout(Math.maxDouble(440.0, self._window.contentWidth()), Math.maxDouble(185.0, self._window.contentHeight()));
+	}
+
+	public void show() { self._window.show(); }
+}

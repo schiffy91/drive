@@ -14,6 +14,7 @@ import ./door/Channel.btrc;
 import ./door/Door.btrc;
 import ./engine/Engine.btrc;
 import ./status/Progress.btrc;
+import ./status/Measure.btrc;
 import ./status/Held.btrc;
 import ./engine/Mirror.btrc;
 import ./push/Push.btrc;
@@ -310,7 +311,7 @@ class Drive {
     class void usage(CLICommandLine options) {
         DriveProgress progress = DriveProgress.read(Drive.runtime(options));
         if (!progress.running) { throw "The engine is not running"; }
-        string measured = DriveUsage.measure(progress);
+        string measured = DriveMeasure.measure(progress);
         if (!options.has("--save")) {
             for pin in progress.pins {
                 string held = f"{DriveCount.words(pin.files)} files, {DriveSize.words(pin.onDisk)} here of {DriveSize.words(pin.inDrive)}";

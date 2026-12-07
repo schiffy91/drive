@@ -76,12 +76,12 @@ class TrayScenario {
 
         print("Held by hand, it says so and how much is left");
         self.drive.drive("pause");
-        self.shows("paused", "3 files to download", "paused, with three of the four still to come");
+        self.shows("paused", "3 downloads", "paused, with three of the four still to come");
 
         print("Let go again: a quarter is here, and the picture and the words agree");
         self.drive.control("stall?on=download&seconds=8");
         self.drive.drive("unpause");
-        self.shows("syncing-025", "Syncing, 25%: 1.0 MB of 4.0 MB, 3 files to download", "a quarter filled, in bytes and in files");
+        self.shows("syncing-025", "Syncing, 25%: 1.0 MB of 4.0 MB", "a quarter filled, in bytes and in files");
 
         print("All of it here");
         self.shows("synced", "Up to date", "back to the mark alone");
@@ -92,9 +92,9 @@ class TrayScenario {
         print("A click opens the window that says more");
         self.machine.succeed(self.session(f"busctl --user call {self.item()} /StatusNotifierItem org.kde.StatusNotifierItem Activate ii 0 0"));
         try {
-            screen.waitForText("Kept on this computer", self.lab.artifact("status.ppm"), 120);
+            screen.waitForText("Kept on This Computer", self.lab.artifact("status.ppm"), 120);
             screen.waitForText("Up to date", self.lab.artifact("status.ppm"), 30);
-            screen.waitForText("all here", self.lab.artifact("status.ppm"), 60);
+            screen.waitForText("4.0 MB", self.lab.artifact("status.ppm"), 60);
             screen.waitForText("4 files", self.lab.artifact("status.ppm"), 30);
         } catch (string error) {
             print(self.machine.succeed("journalctl --no-pager _UID=1000 | tail -30 || true"));
@@ -106,7 +106,7 @@ class TrayScenario {
         self.drive.drive("pause");
         self.drive.put(self.drive.id("Kept"), "film5.bin", "megabyte");
         screen.waitForText("Paused", self.lab.artifact("status-paused.ppm"), 60);
-        screen.waitForText("Resume downloads", self.lab.artifact("status-paused.ppm"), 30);
+        screen.waitForText("Resume", self.lab.artifact("status-paused.ppm"), 30);
         Check.that(true, "a new file in the kept folder, held: the window says paused and offers to resume");
         self.drive.drive("unpause");
         screen.waitForText("Up to date", self.lab.artifact("status-resumed.ppm"), 60);
@@ -118,13 +118,13 @@ class TrayScenario {
 
         print("Many deletions at once wait for a yes: the tray says so and the window lists them");
         self.drive.control(f"delete?id={self.drive.id("Archive")}");  // one change that takes six entries with it
-        self.shows("attention", "Deletions are waiting", "the mark with a warning, and what it is about");
+        self.shows("attention", "Deletions Held", "the mark with a warning, and what it is about");
         self.machine.succeed(self.session(f"busctl --user call {self.item()} /StatusNotifierItem org.kde.StatusNotifierItem Activate ii 0 0"));
         try {
-            screen.waitForText("1 deletion is waiting", self.lab.artifact("status-held.ppm"), 120);
+            screen.waitForText("1 deletion held", self.lab.artifact("status-held.ppm"), 120);
             screen.waitForText("Archive/", self.lab.artifact("status-held.ppm"), 60);
             screen.waitForText("6 entries", self.lab.artifact("status-held.ppm"), 30);
-            screen.waitForText("Let the deletions through", self.lab.artifact("status-held.ppm"), 30);
+            screen.waitForText("Allow Deletions", self.lab.artifact("status-held.ppm"), 30);
         } catch (string error) {
             print(self.machine.succeed(f"drive held --runtime {self.drive.runtime}; journalctl --no-pager _UID=1000 | tail -30 || true"));
             throw error;
@@ -132,7 +132,7 @@ class TrayScenario {
         Check.that(self.drive.drive("held").contains("Archive/"), "`drive held` lists the same entry");
         Check.that(self.machine.succeed(f"ls {self.drive.mount}/Archive | wc -l").trim() == "5", "and nothing has been deleted here");
         self.drive.drive("resume");
-        screen.waitForText("The deletions went through", self.lab.artifact("status-through.ppm"), 90);
+        screen.waitForText("Up to date", self.lab.artifact("status-through.ppm"), 90);
         self.machine.waitUntil(f"! test -e {self.drive.mount}/Archive", 30);
         Check.that(true, "after the yes the folder is gone here too");
         self.machine.sendKey("esc");
@@ -141,9 +141,9 @@ class TrayScenario {
         print("A full Drive asks for attention in the tray and the status window");
         self.drive.control("quota?bytes=1");
         self.machine.succeed(self.session(f"echo full > {self.drive.mount}/Other/full.txt"));
-        self.shows("attention", "The Drive is full", "a full Drive shows the attention mark and says why");
+        self.shows("attention", "Google Drive Full", "a full Drive shows the attention mark and says why");
         self.machine.succeed(self.session(f"busctl --user call {self.item()} /StatusNotifierItem org.kde.StatusNotifierItem Activate ii 0 0"));
-        screen.waitForText("The Drive is full", self.lab.artifact("status-drive-full.ppm"), 120);
+        screen.waitForText("Google Drive Full", self.lab.artifact("status-drive-full.ppm"), 120);
         screen.waitForText("Google Drive has no room", self.lab.artifact("status-drive-full.ppm"), 30);
         Check.that(true, "the status window says the Drive is full");
         self.drive.control("quota?bytes=-1");
@@ -152,21 +152,21 @@ class TrayScenario {
 
         print("A full disk asks for attention in the tray and the status window");
         self.machine.succeed(f"dd if=/dev/zero of={self.drive.store}/filler bs=4096 2>/dev/null || true; dd if=/dev/zero of={self.drive.store}/filler2 bs=512 2>/dev/null || true");
-        self.shows("attention", "No room on the disk", "a full disk shows the attention mark and says why");
-        screen.waitForText("No room on the disk", self.lab.artifact("status-disk-full.ppm"), 60);
+        self.shows("attention", "No Room on Disk", "a full disk shows the attention mark and says why");
+        screen.waitForText("No Room on Disk", self.lab.artifact("status-disk-full.ppm"), 60);
         screen.waitForText("no room left", self.lab.artifact("status-disk-full.ppm"), 30);
         Check.that(true, "the status window says there is no room on the disk");
         self.machine.succeed(f"rm -f {self.drive.store}/filler {self.drive.store}/filler2");
         self.shows("synced", "Up to date", "once room is freed it returns to up to date");
         screen.waitForText("Up to date", self.lab.artifact("status-disk-recovered.ppm"), 60);
 
-        print("A refused sign-in asks for attention and names drive auth");
+        print("A refused sign-in asks for attention and offers browser sign-in");
         self.drive.control("revoke?accept=signed-in-again");
-        self.shows("attention", "Sign-in refused", "a refused sign-in shows the attention mark and says why");
-        self.shows("attention", "drive auth", "and the tooltip says drive auth brings it back");
-        screen.waitForText("Sign-in refused", self.lab.artifact("status-refused.ppm"), 60);
-        screen.waitForText("drive auth", self.lab.artifact("status-refused.ppm"), 30);
-        Check.that(true, "the status window says the sign-in was refused and names drive auth");
+        self.shows("attention", "Sign-in Required", "a refused sign-in shows the attention mark and says why");
+        self.shows("attention", "Sign in again", "and the tooltip says signing in again brings it back");
+        screen.waitForText("Sign-in Required", self.lab.artifact("status-refused.ppm"), 60);
+        screen.waitForText("Sign In", self.lab.artifact("status-refused.ppm"), 30);
+        Check.that(true, "the status window says sign-in is required and offers Sign In");
         self.drive.control("revoke?accept=refresh-ok");
         self.shows("synced", "Up to date", "once the sign-in is accepted again it returns to up to date");
         self.machine.sendKey("esc");
@@ -176,7 +176,7 @@ class TrayScenario {
         self.drive.stop("drive-fake");
         self.shows("offline", "Offline", "faded, and 'Offline'");
         self.drive.stop("drive-engine");
-        self.shows("offline", "Not running", "an engine that does not answer is said to be not running");
+        self.shows("offline", "Engine Stopped", "an engine that does not answer is said to be stopped");
 
         print("An engine that has only just started says so");
         self.machine.succeed(f"printf 'engine 1\\nstarting yes\\n' > {self.drive.runtime}/progress");

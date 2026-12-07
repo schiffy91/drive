@@ -1,65 +1,71 @@
-import Library.System.Terminal.Console;
 import Library.System.FileSystem;
 import Library.System.Platform;
 import Library.System.Process;
+import Library.System.Terminal.Console;
 import Library.UI.Native.Tray;
 
 import ./Progress.btrc;
 
-// The Drive in the system tray: the Drive's mark when everything is here, the mark with how far along it is
-// while files come and go, and a click for the window that says more.
+// The Drive in the system tray: its icon and tooltip track the engine, its menu shows live status
+// and OS-aware actions, and checkmarks stay synced across external CLI or StatusWindow changes.
 class DriveTray {
-    private string runtime;
-    private string icons;
-    private SystemTray tray;
-    private bool measured = false;  // the kept folders were measured since they last changed
+	private string runtime;
+	private string icons;
+	private SystemTray tray;
+	private bool measured = false;  // the kept folders were measured since they last changed
 
-    public DriveTray(string runtime, string icons, string window, string mount) {
-        self.runtime = runtime;
-        self.icons = icons;
-        self.tray = SystemTray("Google Drive");
-        self.tray.icon(self.picture("offline")).tip("Google Drive")
-            .onClick(window)
-            .item("Show status", window)
-            .item("Open the Drive folder", "xdg-open " + ShellWords.quote(mount))
-            .checkItem("Pause downloading kept folders", "if drive progress | grep -q '^paused yes'; then drive unpause; else drive pause; fi > /dev/null", "drive progress | grep -q '^paused yes'")
-            .item("Quit", TraySignal.quit());
-    }
+	public DriveTray(string runtime, string icons, string window, string mount) {
+		self.runtime = runtime;
+		self.icons = icons;
+		self.tray = SystemTray("Google Drive");
+		string togglePause = "if drive progress | grep -q '^paused yes'; then drive unpause; else drive pause; fi > /dev/null";
+		string checkPaused = "drive progress | grep -q '^paused yes'";
+		string statusProbe = "drive status 2>/dev/null | head -n 1 || echo 'Not running'";
+		self.tray.icon(self.picture("offline")).tip("Google Drive").onClick(window).status("Status", statusProbe).item("Show Status", window).item("Open Drive Folder", DrivePlatform.openFolderMenuCommand(mount)).checkItem("Pause Downloads", togglePause, checkPaused).item("Quit", TraySignal.quit());
+	}
 
-    private string picture(string name) { return f"{self.icons}/{name}.svg"; }
+	// macOS NSStatusItem loads raster PNGs cleanly via NSImageRep; Linux SNI uses SVG directly.
+	private string picture(string name) {
+		if (Platform.isMacOS()) {
+			string png = f"{self.icons}/{name}.png";
+			if (FileSystem.exists(png)) { return png; }
+		}
+		return f"{self.icons}/{name}.svg";
+	}
 
-    private void refresh() {
-        DriveProgress progress = DriveProgress.read(self.runtime);
-        self.tray.setIcon(self.picture(progress.icon()));
-        self.tray.setTip(progress.tip());
-        // Measuring walks every kept file, so it is left to another process, and only once things have settled.
-        bool settled = progress.state() == "synced";
-        if (settled && !self.measured) { UnixShell().run("setsid --fork drive usage --save > /dev/null 2>&1 < /dev/null", logFailure=false); }
-        self.measured = settled;
-    }
+	private void refresh() {
+		DriveProgress progress = DriveProgress.read(self.runtime);
+		self.tray.setIcon(self.picture(progress.icon()));
+		self.tray.setTip(progress.tip());
+		self.tray.refreshCheckItems();
+		// Measuring walks every kept file, so it is left to another process, and only once things have settled.
+		bool settled = progress.state() == "synced";
+		if (settled && !self.measured) { UnixShell().run(DrivePlatform.detachedCommand("drive usage --save"), logFailure=false); }
+		self.measured = settled;
+	}
 
-    public int run() {
-        try {
-            self.tray.show();
-        } catch (string error) {  // no session to show it in
-            Console.error(f"drive-tray: no tray to show the Drive in ({error})");
-            return 0;
-        }
-        self.refresh();
-        while (self.tray.pump(2000)) { self.refresh(); }
-        self.tray.close();
-        return 0;
-    }
+	public int run() {
+		try {
+			self.tray.show();
+		} catch (string error) {  // no session to show it in
+			Console.error(f"drive-tray: no tray to show the Drive in ({error})");
+			return 0;
+		}
+		self.refresh();
+		while (self.tray.pump(2000)) { self.refresh(); }
+		self.tray.close();
+		return 0;
+	}
 }
 
 int main() {
-    string runtime = Environment.get("DRIVE_RUNTIME", Environment.get("XDG_RUNTIME_DIR", "/run") + "/drive");
-    string icons = Environment.get("DRIVE_TRAY_ICONS", "");
-    string window = Environment.get("DRIVE_TRAY_WINDOW", "drive-status");
-    string mount = Environment.get("DRIVE_MOUNT", Environment.get("HOME", "") + "/Drive");
-    if (icons.isEmpty() || !FileSystem.isDir(icons)) {
-        Console.error("drive-tray: DRIVE_TRAY_ICONS does not name the folder of its pictures");
-        return 2;
-    }
-    return DriveTray(runtime, icons, window, mount).run();
+	string runtime = Environment.get("DRIVE_RUNTIME", Environment.get("XDG_RUNTIME_DIR", "/run") + "/drive");
+	string icons = Environment.get("DRIVE_TRAY_ICONS", "");
+	string window = Environment.get("DRIVE_TRAY_WINDOW", "drive-status");
+	string mount = Environment.get("DRIVE_MOUNT", Environment.get("HOME", "") + "/Drive");
+	if (icons.isEmpty() || !FileSystem.isDir(icons)) {
+		Console.error("drive-tray: DRIVE_TRAY_ICONS does not name the folder of its pictures");
+		return 2;
+	}
+	return DriveTray(runtime, icons, window, mount).run();
 }

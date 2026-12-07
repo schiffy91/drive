@@ -1,0 +1,1691 @@
+import Library.Core.Math;
+import Library.Interop.Callback;
+import Library.Media.Image;
+import Library.System.Concurrency;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+import Library.UI.Native;
+import Library.UI.Native.IButton;
+import Library.UI.Native.IContainer;
+import Library.UI.Native.ILabel;
+import Library.UI.Native.IPanel;
+import Library.UI.Native.IProgressIndicator;
+import Library.UI.Native.IScrollView;
+import Library.UI.Native.IView;
+import Library.UI.Native.IWindow;
+import Library.UI.Native.KeyChords;
+import Library.UI.Native.Menu;
+
+import ../ui/Theme.btrc;
+import ./Held.btrc;
+import ./Progress.btrc;
+
+enum DriveStatusJobKind {
+	DRIVE_STATUS_JOB_COMMAND,
+	DRIVE_STATUS_JOB_REFRESH
+};
+
+class DriveStatusWork extends BackgroundJobWork {
+	public DriveStatusJobKind kind;
+	public string command = "";
+	public string runtime = "";
+	public bool loadHeld = false;
+	public bool triggerHeldRefresh = false;
+	public DriveProgress? progress = null;
+	public string heldText = "";
+	public Vector<HeldEntry> entries = [];
+
+	public DriveStatusWork(DriveStatusJobKind kind) { self.kind = kind; }
+
+	class DriveStatusWork forCommand(string command) {
+		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_COMMAND);
+		work.command = command;
+		return work;
+	}
+
+	class DriveStatusWork forRefresh(string runtime, bool loadHeld, bool triggerHeldRefresh) {
+		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_REFRESH);
+		work.runtime = runtime;
+		work.loadHeld = loadHeld;
+		work.triggerHeldRefresh = triggerHeldRefresh;
+		return work;
+	}
+}
+
+BackgroundJobCompletionKind runDriveStatusJob(BackgroundJobWork work, BackgroundJobCancellation cancellation) {
+	DriveStatusWork job = (DriveStatusWork)work;
+	if (cancellation.requested()) { return BACKGROUND_JOB_CANCELLED; }
+	if (job.kind == DRIVE_STATUS_JOB_COMMAND) {
+		UnixShell().run(job.command, logFailure=false);
+		return BACKGROUND_JOB_COMPLETED;
+	}
+	DriveProgress progress = DriveProgress.read(job.runtime);
+	DriveUsage.apply(progress, FileSystem.readText(DriveUsage.file()));
+	job.progress = progress;
+	if (job.loadHeld || progress.held) {
+		if (job.triggerHeldRefresh && progress.held) { UnixShell().run(DrivePlatform.detachedCommand("drive held"), logFailure=false); }
+		job.heldText = FileSystem.readText(HeldList.file(job.runtime));
+		job.entries = HeldList.read(job.runtime);
+	}
+	return BACKGROUND_JOB_COMPLETED;
+}
+
+enum StatusActionKind {
+	STATUS_ACTION_OPEN_MOUNT = 1,
+	STATUS_ACTION_CLOSE = 2,
+	STATUS_ACTION_TOGGLE_PAUSE = 3,
+	STATUS_ACTION_REFRESH = 4,
+	STATUS_ACTION_SIGN_IN = 5,
+	STATUS_ACTION_KEEP_LOCAL = 6,
+	STATUS_ACTION_ALLOW_DELETIONS = 7,
+	STATUS_ACTION_PREV_HELD_PAGE = 8,
+	STATUS_ACTION_NEXT_HELD_PAGE = 9
+};
+
+class StatusButtonDispatch implements IButtonAction {
+	private StatusWindow _owner;
+	private StatusActionKind _action;
+
+	public StatusButtonDispatch(StatusWindow owner, StatusActionKind action) {
+		self._owner = owner;
+		self._action = action;
+	}
+
+	public void invoke() { self._owner.performAction(self._action); }
+}
+
+class StatusMenuDispatch implements IMenuHandler {
+	private StatusWindow _owner;
+
+	public StatusMenuDispatch(StatusWindow owner) { self._owner = owner; }
+
+	public void menuItemChosen(int id) {
+		if (id == 1) { self._owner.performAction(STATUS_ACTION_OPEN_MOUNT); }
+		else if (id == 2) { self._owner.performAction(STATUS_ACTION_CLOSE); }
+		else if (id == 3) { self._owner.performAction(STATUS_ACTION_TOGGLE_PAUSE); }
+		else if (id == 4) { self._owner.performAction(STATUS_ACTION_REFRESH); }
+	}
+}
+
+class StatusWindowResize implements IWindowStateHandler {
+	private StatusWindow _owner;
+
+	public StatusWindowResize(StatusWindow owner) { self._owner = owner; }
+
+	public void stateChanged(WindowState state) {
+		if (state.width > 0.0 && state.height > 0.0) { self._owner.onWindowResized(state.width, state.height); }
+	}
+}
+
+class StatusKeys implements IWindowKeyHandler {
+	private StatusWindow _owner;
+	private KeyChord _openChord;
+	private KeyChord _closeChord;
+	private KeyChord _pauseChord;
+	private KeyChord _refreshChord;
+
+	public StatusKeys(StatusWindow owner) {
+		self._owner = owner;
+		self._openChord = KeyChord.parse("Primary+O");
+		self._closeChord = KeyChord.parse("Primary+W");
+		self._pauseChord = KeyChord.parse("Primary+P");
+		self._refreshChord = KeyChord.parse("Primary+R");
+	}
+
+	public bool key(AppKeyboardEvent event) {
+		if (event.action != APP_KEY_PRESSED && event.action != APP_KEY_REPEATED) { return false; }
+		if (event.action == APP_KEY_PRESSED) {
+			var mods = event.modifiers;
+			if (event.key == APP_KEY_ESCAPE && !mods.control && !mods.alt && !mods.command) {
+				self._owner.performAction(STATUS_ACTION_CLOSE);
+				return true;
+			}
+			if (self._closeChord.matches(event)) {
+				self._owner.performAction(STATUS_ACTION_CLOSE);
+				return true;
+			}
+			if (self._openChord.matches(event)) {
+				self._owner.performAction(STATUS_ACTION_OPEN_MOUNT);
+				return true;
+			}
+			if (self._pauseChord.matches(event)) {
+				self._owner.performAction(STATUS_ACTION_TOGGLE_PAUSE);
+				return true;
+			}
+			if (self._refreshChord.matches(event)) {
+				self._owner.performAction(STATUS_ACTION_REFRESH);
+				return true;
+			}
+		}
+		if (event.key == APP_KEY_DOWN) { return self._owner.scrollHeldBy(28.0); }
+		if (event.key == APP_KEY_UP) { return self._owner.scrollHeldBy(-28.0); }
+		if (event.key == APP_KEY_PAGE_DOWN) { return self._owner.scrollHeldPage(1.0); }
+		if (event.key == APP_KEY_PAGE_UP) { return self._owner.scrollHeldPage(-1.0); }
+		return false;
+	}
+}
+
+class HeldScrollObserver implements IScrollControlEventHandler {
+	private StatusWindow _owner;
+
+	public HeldScrollObserver(StatusWindow owner) { self._owner = owner; }
+
+	public void scrollEvent(ScrollControlEvent event) { self._owner.updateHeldScrollThumb(); }
+}
+
+class KeptScrollObserver implements IScrollControlEventHandler {
+	private StatusWindow _owner;
+
+	public KeptScrollObserver(StatusWindow owner) { self._owner = owner; }
+
+	public void scrollEvent(ScrollControlEvent event) { self._owner.updateKeptScrollThumb(); }
+}
+
+class HeldRowHover implements IViewPointerHandler {
+	private HeldRowView _row;
+
+	public HeldRowHover(HeldRowView row) { self._row = row; }
+
+	public bool pointer(AppPointerEvent event) {
+		if (event.action == APP_POINTER_ENTERED) { self._row.setHovered(true); }
+		else if (event.action == APP_POINTER_EXITED || event.action == APP_POINTER_CANCELLED) { self._row.setHovered(false); }
+		return false;
+	}
+}
+
+// One pooled 28 px row inside the held-deletions table. Reused in place across refreshes so
+// rebuilding 40 or 100 rows stays sub-millisecond with zero leaked views.
+class HeldRowView {
+	private IPanel _panel;
+	private ILabel _path;
+	private IButton _pathTip;
+	private StatusPill _origin;
+	private ILabel _wasWhen;
+	private ILabel _nowWhen;
+	private ILabel _wasSize;
+	private ILabel _nowSize;
+	private string _fullPath = "";
+	private int _rowIndex = 0;
+	private bool _hovered = false;
+	private bool _hoverBound = false;
+	private double _lastPathW = -1.0;
+
+	public HeldRowView() {
+		self._panel = GUI.createPanel(StudioColors.card(), 0.0);
+		self._panel.setDarkAppearance(true);
+
+		self._path = GUI.createLabel("");
+		self._path.setFont(12.0, false);
+
+		self._pathTip = GUI.createButton("");
+		self._pathTip.setBordered(false);
+		self._pathTip.setTransparent(true);
+		self._pathTip.setCursor(VIEW_CURSOR_POINTER);
+
+		self._origin = StatusPill("Drive", StudioColors.amberPillBorder(), StudioColors.amberPillBg(), 10.5, 9.0);
+
+		self._wasWhen = GUI.createLabel("");
+		self._wasWhen.setFont(11.5, false);
+		self._wasWhen.setSecondary(true);
+
+		self._nowWhen = GUI.createLabel("");
+		self._nowWhen.setFont(11.5, false);
+		self._nowWhen.setSecondary(true);
+
+		self._wasSize = GUI.createLabel("");
+		self._wasSize.setFont(11.5, false);
+
+		self._nowSize = GUI.createLabel("");
+		self._nowSize.setFont(11.5, false);
+		self._nowSize.setSecondary(true);
+
+		self._panel.attach(self._path);
+		self._panel.attach(self._origin.view());
+		self._panel.attach(self._wasWhen);
+		self._panel.attach(self._nowWhen);
+		self._panel.attach(self._wasSize);
+		self._panel.attach(self._nowSize);
+		self._panel.attach(self._pathTip);
+	}
+
+	public IView view() { return self._panel; }
+
+	public void bindHover(CallbackScope scope) {
+		if (self._hoverBound) { return; }
+		self._hoverBound = true;
+		self._pathTip.onPointer(HeldRowHover(self), scope);
+	}
+
+	public void setHovered(bool hovered) {
+		if (self._hovered == hovered) { return; }
+		self._hovered = hovered;
+		self.applyBackground();
+	}
+
+	private void applyBackground() {
+		if (self._hovered) { self._panel.setFill(StudioColors.rowHover()); }
+		else { self._panel.setFill(self._rowIndex % 2 == 1 ? StudioColors.zebraRow() : StudioColors.card()); }
+	}
+
+	private bool _visible = true;
+
+	public void setVisible(bool visible) {
+		if (self._visible == visible) { return; }
+		self._visible = visible;
+		self._panel.setVisible(visible);
+	}
+
+	public void bind(HeldEntry entry, int rowIndex, double pathWidth) {
+		self._rowIndex = rowIndex;
+		self._fullPath = entry.path;
+		self._lastPathW = -1.0;
+		self._pathTip.setToolTip(entry.path);
+		if (entry.isLocal()) { self._origin.setBadge("Here", StudioColors.bluePillBorder(), StudioColors.bluePillBg()); }
+		else { self._origin.setBadge("Drive", StudioColors.amberPillBorder(), StudioColors.amberPillBg()); }
+		self._wasWhen.setText(entry.wasWhen());
+		self._nowWhen.setText(entry.nowWhen());
+		self._wasSize.setText(entry.wasHolds());
+		self._nowSize.setText(entry.nowHolds());
+		self.applyBackground();
+		self.updateTruncatedPath(pathWidth);
+	}
+
+	private void updateTruncatedPath(double pathWidth) {
+		int maxChars = (int)Math.floorDouble(Math.maxDouble(16.0, (pathWidth - 8.0) / 6.7));
+		if (Math.absDouble(pathWidth - self._lastPathW) < 4.0) { return; }
+		self._lastPathW = pathWidth;
+		self._path.setText(PathFormat.middleTruncate(self._fullPath, maxChars));
+	}
+
+	public void arrange(double y, double totalW, double pathW, double originW, double modW, double nowW, double sizeW, double nowSizeW) {
+		double rowH = 28.0;
+		self._panel.arrange(0.0, y, totalW, rowH);
+		self.updateTruncatedPath(pathW);
+
+		double x = 12.0;
+		double labelH = 16.0;
+		double labelY = Math.floorDouble((rowH - labelH) / 2.0);
+		self._path.arrange(x, labelY, Math.maxDouble(40.0, pathW - 8.0), labelH);
+		self._pathTip.arrange(0.0, 0.0, x + pathW, rowH);
+		x += pathW;
+
+		double pillW = 54.0;
+		double pillH = 18.0;
+		self._origin.arrange(x + Math.floorDouble((originW - pillW) / 2.0), Math.floorDouble((rowH - pillH) / 2.0), pillW, pillH);
+		x += originW;
+
+		self._wasWhen.arrange(x + 4.0, labelY, Math.maxDouble(20.0, modW - 8.0), labelH);
+		x += modW;
+
+		self._nowWhen.arrange(x + 4.0, labelY, Math.maxDouble(20.0, nowW - 8.0), labelH);
+		x += nowW;
+
+		double wsW = Math.minDouble(sizeW - 8.0, Math.ceilDouble(self._wasSize.fittingWidth()));
+		self._wasSize.arrange(x + sizeW - 8.0 - wsW, labelY, Math.maxDouble(0.0, wsW), labelH);
+		x += sizeW;
+
+		double nsW = Math.minDouble(nowSizeW - 10.0, Math.ceilDouble(self._nowSize.fittingWidth()));
+		self._nowSize.arrange(x + nowSizeW - 10.0 - nsW, labelY, Math.maxDouble(0.0, nsW), labelH);
+	}
+}
+
+class KeptRevealAction implements IButtonAction {
+	private StatusWindow _owner;
+	private KeptRowView _row;
+
+	public KeptRevealAction(StatusWindow owner, KeptRowView row) {
+		self._owner = owner;
+		self._row = row;
+	}
+
+	public void invoke() { self._owner.openKeptFolder(self._row.pinPath()); }
+}
+
+class KeptRowContextHandler implements IMenuHandler {
+	private StatusWindow _owner;
+	private string _pinPath;
+
+	public KeptRowContextHandler(StatusWindow owner, string pinPath) {
+		self._owner = owner;
+		self._pinPath = pinPath;
+	}
+
+	public void menuItemChosen(int id) {
+		if (id == 1) { self._owner.openKeptFolder(self._pinPath); }
+		else if (id == 2) { self._owner.copyKeptFolderPath(self._pinPath); }
+		else if (id == 3) { self._owner.confirmUnpinFolder(self._pinPath); }
+	}
+}
+
+class KeptRowPointer implements IViewPointerHandler {
+	private StatusWindow _owner;
+	private KeptRowView _row;
+
+	public KeptRowPointer(StatusWindow owner, KeptRowView row) {
+		self._owner = owner;
+		self._row = row;
+	}
+
+	public bool pointer(AppPointerEvent event) {
+		if (event.action == APP_POINTER_ENTERED) { self._row.setHovered(true); return false; }
+		if (event.action == APP_POINTER_EXITED || event.action == APP_POINTER_CANCELLED) { self._row.setHovered(false); return false; }
+		if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_SECONDARY) {
+			self._owner.showKeptContextMenu(self._row, event.logicalX, event.logicalY);
+			return true;
+		}
+		return false;
+	}
+}
+
+// One 52 px structured kept-folder row with status dot, folder path, tabular metrics or
+// Measuring spinner, Volume offline badge, trailing reveal button, and right-click context menu.
+class KeptRowView {
+	private StatusWindow _owner;
+	private CallbackScope _scope = CallbackScope();
+	private IPanel _panel;
+	private IPanel _divider;
+	private IPanel _dot;
+	private ILabel _title;
+	private IProgressIndicator _measuring;
+	private ILabel _subtitle;
+	private StatusPill _offlinePill;
+	private ActionButton _reveal;
+	private string _pinPath = "";
+	private bool _here = true;
+	private bool _dimmed = false;
+	private bool _hovered = false;
+	private bool _isMeasuring = false;
+	private bool _showDivider = false;
+	private bool _bound = false;
+
+	public KeptRowView(StatusWindow owner) {
+		self._owner = owner;
+		self._panel = GUI.createPanel(StudioColors.card(), 0.0);
+		self._panel.setDarkAppearance(true);
+		self._panel.setCursor(VIEW_CURSOR_POINTER);
+
+		self._divider = GUI.createPanel(StudioColors.divider(), 0.0);
+		self._dot = GUI.createPanel(StudioColors.green(), 3.5);
+		self._title = GUI.createLabel("");
+		self._title.setFont(13.0, true);
+
+		self._measuring = GUI.createProgressIndicator();
+		self._measuring.setVisible(false);
+
+		self._subtitle = GUI.createLabel("");
+		self._subtitle.setFont(12.0, false);
+		self._subtitle.setSecondary(true);
+
+		self._offlinePill = StatusPill("Volume offline", StudioColors.amberPillBorder(), StudioColors.amberPillBg(), 11.0, 10.0);
+		self._offlinePill.setVisible(false);
+
+		self._reveal = ActionButton("folder", DrivePlatform.revealFolderTip(), ACTION_BUTTON_ICON);
+
+		self._panel.attach(self._divider);
+		self._panel.attach(self._dot);
+		self._panel.attach(self._title);
+		self._panel.attach(self._measuring);
+		self._panel.attach(self._subtitle);
+		self._panel.attach(self._offlinePill.view());
+		self._panel.attach(self._reveal.view());
+	}
+
+	public IView view() { return self._panel; }
+
+	public IPanel panel() { return self._panel; }
+
+	public string pinPath() { return self._pinPath; }
+
+	public bool isHere() { return self._here; }
+
+	public CallbackScope scope() { return self._scope; }
+
+	public void bindEvents() {
+		if (self._bound) { return; }
+		self._bound = true;
+		self._reveal.bindHover(self._scope);
+		self._reveal.button().onAction(KeptRevealAction(self._owner, self), self._scope);
+		self._panel.onPointer(KeptRowPointer(self._owner, self), self._scope);
+	}
+
+	public void setHovered(bool hovered) {
+		if (self._hovered == hovered) { return; }
+		self._hovered = hovered;
+		self.applyBackground();
+	}
+
+	private void applyBackground() {
+		if (self._hovered && !self._dimmed) { self._panel.setFill(StudioColors.rowHover()); }
+		else { self._panel.setFill(self._dimmed ? StudioColors.cardDimmed() : StudioColors.card()); }
+	}
+
+	public void update(DrivePin pin, bool dimmed, bool showTopDivider) {
+		self._pinPath = pin.path;
+		self._here = pin.here;
+		self._dimmed = dimmed;
+		self._showDivider = showTopDivider;
+		self._divider.setVisible(showTopDivider);
+
+		string displayName = pin.path.isEmpty() ? "Whole Google Drive" : pin.path;
+		self._title.setText(displayName);
+		self._title.setSecondary(dimmed);
+
+		self._isMeasuring = pin.here && pin.free < 0LL;
+		self._measuring.setVisible(self._isMeasuring);
+		self._measuring.setRunning(self._isMeasuring);
+
+		if (!pin.here) {
+			self._dot.setFill(dimmed ? StudioColors.pausedBar() : StudioColors.amber());
+			self._subtitle.setText("Reconnect its volume to resume syncing");
+			self._offlinePill.setVisible(true);
+			self._reveal.setVisible(false);
+		} else {
+			bool downloading = pin.free >= 0LL && pin.onDisk < pin.inDrive;
+			if (dimmed) { self._dot.setFill(StudioColors.pausedBar()); }
+			else if (self._isMeasuring || downloading) { self._dot.setFill(StudioColors.blue()); }
+			else { self._dot.setFill(StudioColors.green()); }
+
+			if (self._isMeasuring) {
+				self._subtitle.setText("Measuring\u2026");
+			} else {
+				string files = f"{DriveCount.words(pin.files)} {pin.files == 1 ? "file" : "files"}";
+				string freeText = f"{DriveSize.words(pin.free)} free";
+				if (pin.onDisk >= pin.inDrive) { self._subtitle.setText(f"{DriveSize.words(pin.inDrive)} \u00b7 {files} \u00b7 {freeText}"); }
+				else { self._subtitle.setText(f"{DriveSize.words(pin.onDisk)} of {DriveSize.words(pin.inDrive)} \u00b7 {files} \u00b7 {freeText}"); }
+			}
+			self._offlinePill.setVisible(false);
+			self._reveal.setVisible(true);
+			self._reveal.setToolTip(f"{DrivePlatform.revealFolderTip()}: {displayName}");
+		}
+		self.applyBackground();
+	}
+
+	public void arrange(double y, double width) {
+		double rowH = 52.0;
+		self._panel.arrange(0.0, y, width, rowH);
+		if (self._showDivider) { self._divider.arrange(14.0, 0.0, Math.maxDouble(0.0, width - 28.0), 1.0); }
+
+		double trailingReserved = 14.0;
+		if (!self._here) {
+			double pillW = self._offlinePill.fittingWidth(9.0, 92.0);
+			self._offlinePill.arrange(width - 14.0 - pillW, 15.0, pillW, 22.0);
+			trailingReserved = 14.0 + pillW + 10.0;
+		} else {
+			self._reveal.arrange(width - 12.0 - 28.0, 12.0, 28.0, 28.0);
+			trailingReserved = 12.0 + 28.0 + 10.0;
+		}
+
+		double leftPad = 14.0;
+		self._dot.arrange(leftPad, 15.0, 7.0, 7.0);
+		double textX = leftPad + 15.0;
+		double textW = Math.maxDouble(80.0, width - textX - trailingReserved);
+		self._title.arrange(textX, 10.0, textW, 17.0);
+
+		if (self._isMeasuring) {
+			self._measuring.arrange(textX, 30.0, 14.0, 14.0);
+			self._subtitle.arrange(textX + 20.0, 29.0, Math.maxDouble(40.0, textW - 20.0), 16.0);
+		} else {
+			self._subtitle.arrange(textX, 29.0, textW, 16.0);
+		}
+	}
+
+	private bool _visible = true;
+
+	public void setVisible(bool visible) {
+		if (self._visible == visible) { return; }
+		self._visible = visible;
+		self._panel.setVisible(visible);
+		if (!visible) { self._measuring.setRunning(false); }
+	}
+
+	public void closeDetached() {
+		self._scope.cancel();
+		self._measuring.setRunning(false);
+		self._panel.close();
+	}
+}
+
+// The Drive status window: live sync status, progress visuals, held-deletions review with safe recovery,
+// structured kept-folder cards with interactive actions, native menu bar, and responsive dark-studio layout.
+class StatusWindow implements IApplicationWork {
+	private string _runtime;
+	private string _mount;
+	private CallbackScope _actions;
+	private CallbackScope _contextScope = CallbackScope();
+	private IWindow _window;
+	private IPanel _root;
+
+	// Header section
+	private IPanel _statusDot;
+	private IProgressIndicator _syncSpinner;
+	private ILabel _headline;
+	private StatusPill _statusPill;
+	private ILabel _detail;
+
+	// Dynamic syncing/paused progress card
+	private BorderedCard _progressCard;
+	private IPanel _progressTrack;
+	private IPanel _progressFill;
+	private ILabel _progressPct;
+	private ILabel _currentFile;
+	private IButton _currentFileTip;
+	private bool _showProgress = false;
+	private int _progressPercent = -1;
+	private bool _progressPaused = false;
+	private string _currentPath = "";
+
+	// Dynamic recovery banner (Sign-in Required / Engine Stopped)
+	private BorderedCard _recoveryCard;
+	private ILabel _recoveryText;
+	private ActionButton _recoveryButton;
+	private bool _showRecovery = false;
+	private bool _recoveryIsSignIn = false;
+
+	// Dynamic held deletions panel (framed card + fixed header + pooled 28 px rows + pagination + safe actions)
+	private ILabel _heldHeading;
+	private ILabel _heldSummary;
+	private BorderedCard _heldCard;
+	private IPanel _heldHeaderBar;
+	private IPanel _heldHeaderDivider;
+	private ILabel _colPath;
+	private ILabel _colOrigin;
+	private ILabel _colWasWhen;
+	private ILabel _colNowWhen;
+	private ILabel _colWasSize;
+	private ILabel _colNowSize;
+	private IScrollView _heldScroll;
+	private IContainer _heldListContainer;
+	private IPanel _heldScrollTrack;
+	private IPanel _heldScrollThumb;
+	private IPanel _heldFooterDivider;
+	private IPanel _heldFooterBar;
+	private ILabel _heldFooterNote;
+	private ActionButton _heldPrev;
+	private ActionButton _heldNext;
+	private ActionButton _keepLocal;
+	private ActionButton _allowDeletions;
+	private Vector<HeldRowView> _heldRowPool = [];
+	private Vector<HeldEntry> _heldEntries = [];
+	private int _heldPage = 0;
+	private int _heldLocalCount = 0;
+	private double _heldViewportH = 224.0;
+	private double _heldContentH = 0.0;
+	private bool _showHeld = false;
+	private bool _heldClearedNotice = false;
+	private string _listedHeldText = "\n";
+
+	// Kept folders section
+	private ILabel _keptHeading;
+	private StatusPill _keptCountPill;
+	private StatusPill _keptStalePill;
+	private BorderedCard _keptCard;
+	private ILabel _keptEmptyLabel;
+	private ILabel _keptEmptySub;
+	private IScrollView _keptScroll;
+	private IContainer _keptRowsContainer;
+	private IPanel _keptScrollTrack;
+	private IPanel _keptScrollThumb;
+	private Vector<KeptRowView> _keptRows = [];
+	private int _keptPinCount = 0;
+	private double _keptViewportH = 0.0;
+	private double _keptContentH = 0.0;
+	private bool _keptDimmed = false;
+
+	// Footnote + footer action bar
+	private ILabel _footnote;
+	private IPanel _footerDivider;
+	private ActionButton _openButton;
+	private ActionButton _pauseButton;
+	private ActionButton _closeButton;
+
+	// State & background worker
+	private BackgroundJobExecutor? _worker = null;
+	private ICallbackRegistration? _timer = null;
+	private ICallbackRegistration? _menuBarReg = null;
+	private StatusKeys _keys;
+	private DriveProgress _current = DriveProgress();
+	private int _ticks = 0;
+	private bool _refreshInFlight = false;
+	private bool _userResized = false;
+	private bool _inProgrammaticResize = false;
+	private double _windowW = 520.0;
+	private double _windowH = 380.0;
+	private bool _wasHeldMode = false;
+	private bool _enableCommands = true;
+
+	public StatusWindow(string runtime, string mount, CallbackScope actions, bool enableBackgroundJobs = true, bool installMenu = true) {
+		self._runtime = runtime;
+		self._mount = mount;
+		self._actions = actions;
+		self._enableCommands = enableBackgroundJobs;
+
+		if (enableBackgroundJobs) {
+			BackgroundJobsOpen opened = BackgroundJobExecutor.open(2, 32);
+			if (opened.kind == BACKGROUND_JOBS_OPENED) { self._worker = opened.executor; }
+		}
+
+		DriveProgress progress = DriveProgress.read(runtime);
+		DriveUsage.apply(progress, FileSystem.readText(DriveUsage.file()));
+		bool startHeld = progress.held;
+		double initW = startHeld ? 860.0 : 520.0;
+		double initH = startHeld ? 620.0 : 380.0;
+		self._windowW = initW;
+		self._windowH = initH;
+		self._wasHeldMode = startHeld;
+
+		self._window = GUI.createWindow("Google Drive", initW, initH);
+		self._window.setMinimumContentSize(startHeld ? 680.0 : 480.0, startHeld ? 460.0 : 320.0);
+
+		self._root = GUI.createPanel(StudioColors.base(), 0.0);
+		self._root.setDarkAppearance(true);
+
+		// Header
+		self._statusDot = GUI.createPanel(StudioColors.green(), 5.0);
+		self._syncSpinner = GUI.createProgressIndicator();
+		self._syncSpinner.setVisible(false);
+		self._headline = GUI.createLabel("Up to date");
+		self._headline.setFont(18.0, true);
+		self._statusPill = StatusPill("Synced", StudioColors.greenPillBorder(), StudioColors.greenPillBg(), 11.0, 10.0);
+		self._detail = GUI.createLabel("");
+		self._detail.setFont(13.0, false);
+		self._detail.setSecondary(true);
+		self._detail.setWrapping(true);
+		self._root.attach(self._statusDot);
+		self._root.attach(self._syncSpinner);
+		self._root.attach(self._headline);
+		self._root.attach(self._statusPill.view());
+		self._root.attach(self._detail);
+
+		// Progress card
+		self._progressCard = BorderedCard(StudioColors.cardBorder(), StudioColors.card(), 8.0);
+		self._progressTrack = GUI.createPanel(StudioColors.track(), 3.0);
+		self._progressFill = GUI.createPanel(StudioColors.blue(), 3.0);
+		self._progressTrack.attach(self._progressFill);
+		self._progressPct = GUI.createLabel("0%");
+		self._progressPct.setFont(12.0, true);
+		self._currentFile = GUI.createLabel("");
+		self._currentFile.setFont(12.0, false);
+		self._currentFile.setSecondary(true);
+		self._currentFileTip = GUI.createButton("");
+		self._currentFileTip.setBordered(false);
+		self._currentFileTip.setTransparent(true);
+		self._currentFileTip.setToolTip("Current file being transferred");
+		self._currentFileTip.setCursor(VIEW_CURSOR_DEFAULT);
+		self._progressCard.inner().attach(self._progressTrack);
+		self._progressCard.inner().attach(self._progressPct);
+		self._progressCard.inner().attach(self._currentFile);
+		self._progressCard.inner().attach(self._currentFileTip);
+		self._progressCard.setVisible(false);
+		self._root.attach(self._progressCard.outer());
+
+		// Recovery banner
+		self._recoveryCard = BorderedCard(StudioColors.redBannerBorder(), StudioColors.redBannerBg(), 8.0);
+		self._recoveryText = GUI.createLabel("");
+		self._recoveryText.setFont(12.5, false);
+		self._recoveryText.setWrapping(true);
+		self._recoveryButton = ActionButton("Sign In\u2026", "Sign in to Google Drive in your browser", ACTION_BUTTON_PRIMARY, 13.0, 92.0, 14.0);
+		self._recoveryCard.inner().attach(self._recoveryText);
+		self._recoveryCard.inner().attach(self._recoveryButton.view());
+		self._recoveryCard.setVisible(false);
+		self._root.attach(self._recoveryCard.outer());
+
+		// Held deletions panel
+		self._heldHeading = GUI.createLabel("Held Deletions");
+		self._heldHeading.setFont(13.0, true);
+		self._heldSummary = GUI.createLabel("");
+		self._heldSummary.setFont(12.0, false);
+		self._heldSummary.setSecondary(true);
+		self._heldCard = BorderedCard(StudioColors.cardBorder(), StudioColors.card(), 8.0);
+		self._heldHeaderBar = GUI.createPanel(StudioColors.tableHeader(), 0.0);
+		self._heldHeaderBar.setDarkAppearance(true);
+		self._heldHeaderDivider = GUI.createPanel(StudioColors.cardBorder(), 0.0);
+		self._colPath = self.makeHeaderLabel("Path");
+		self._colOrigin = self.makeHeaderLabel("Deleted");
+		self._colOrigin.setCentered(true);
+		self._colWasWhen = self.makeHeaderLabel("Modified");
+		self._colNowWhen = self.makeHeaderLabel("Now modified");
+		self._colWasSize = self.makeHeaderLabel("Size");
+		self._colNowSize = self.makeHeaderLabel("Now size");
+		self._heldHeaderBar.attach(self._colPath);
+		self._heldHeaderBar.attach(self._colOrigin);
+		self._heldHeaderBar.attach(self._colWasWhen);
+		self._heldHeaderBar.attach(self._colNowWhen);
+		self._heldHeaderBar.attach(self._colWasSize);
+		self._heldHeaderBar.attach(self._colNowSize);
+
+		self._heldScroll = GUI.createScrollView();
+		self._heldListContainer = GUI.createContainer();
+		self._heldScroll.attach(self._heldListContainer);
+		self._heldScrollTrack = GUI.createPanel(StudioColors.scrollTrack(), 3.0);
+		self._heldScrollThumb = GUI.createPanel(StudioColors.scrollThumb(), 3.0);
+		self._heldScrollTrack.attach(self._heldScrollThumb);
+		self._heldScrollTrack.setVisible(false);
+
+		self._heldFooterDivider = GUI.createPanel(StudioColors.cardBorder(), 0.0);
+		self._heldFooterBar = GUI.createPanel(StudioColors.cardFooter(), 0.0);
+		self._heldFooterBar.setDarkAppearance(true);
+		self._heldFooterNote = GUI.createLabel("");
+		self._heldFooterNote.setFont(12.0, false);
+		self._heldFooterNote.setSecondary(true);
+		self._heldPrev = ActionButton("Previous", "Show previous 50 held deletions", ACTION_BUTTON_SECONDARY, 12.0, 74.0, 10.0);
+		self._heldNext = ActionButton("Show next 50", "Show next 50 held deletions", ACTION_BUTTON_SECONDARY, 12.0, 96.0, 10.0);
+		self._keepLocal = ActionButton("Keep Local Files", "Restore files deleted on this computer from Google Drive", ACTION_BUTTON_PRIMARY, 13.0, 128.0, 14.0);
+		self._allowDeletions = ActionButton("Allow Deletions\u2026", "Review confirmation before permanently applying held deletions", ACTION_BUTTON_DESTRUCTIVE, 13.0, 132.0, 14.0);
+		self._heldFooterBar.attach(self._heldFooterNote);
+		self._heldFooterBar.attach(self._heldPrev.view());
+		self._heldFooterBar.attach(self._heldNext.view());
+		self._heldFooterBar.attach(self._keepLocal.view());
+		self._heldFooterBar.attach(self._allowDeletions.view());
+
+		self._heldCard.inner().attach(self._heldHeaderBar);
+		self._heldCard.inner().attach(self._heldHeaderDivider);
+		self._heldCard.inner().attach(self._heldScroll);
+		self._heldCard.inner().attach(self._heldScrollTrack);
+		self._heldCard.inner().attach(self._heldFooterDivider);
+		self._heldCard.inner().attach(self._heldFooterBar);
+
+		self._heldHeading.setVisible(false);
+		self._heldSummary.setVisible(false);
+		self._heldCard.setVisible(false);
+		self._root.attach(self._heldHeading);
+		self._root.attach(self._heldSummary);
+		self._root.attach(self._heldCard.outer());
+
+		// Kept folders section
+		self._keptHeading = GUI.createLabel("Kept on This Computer");
+		self._keptHeading.setFont(13.0, true);
+		self._keptCountPill = StatusPill("0", StudioColors.mutedPillBorder(), StudioColors.mutedPillBg(), 11.0, 9.0);
+		self._keptStalePill = StatusPill("Last known \u00b7 Not syncing", StudioColors.redPillBorder(), StudioColors.redPillBg(), 11.0, 9.0);
+		self._keptStalePill.setVisible(false);
+		self._keptCard = BorderedCard(StudioColors.cardBorder(), StudioColors.card(), 8.0);
+		self._keptEmptyLabel = GUI.createLabel("No folders kept offline yet");
+		self._keptEmptyLabel.setFont(13.0, true);
+		self._keptEmptySub = GUI.createLabel("Pin any folder from your file manager to keep a full local copy on this computer.");
+		self._keptEmptySub.setFont(12.0, false);
+		self._keptEmptySub.setSecondary(true);
+		self._keptEmptySub.setWrapping(true);
+		self._keptScroll = GUI.createScrollView();
+		self._keptRowsContainer = GUI.createContainer();
+		self._keptScroll.attach(self._keptRowsContainer);
+		self._keptScrollTrack = GUI.createPanel(StudioColors.scrollTrack(), 3.0);
+		self._keptScrollThumb = GUI.createPanel(StudioColors.scrollThumb(), 3.0);
+		self._keptScrollTrack.attach(self._keptScrollThumb);
+		self._keptScrollTrack.setVisible(false);
+		self._keptCard.inner().attach(self._keptEmptyLabel);
+		self._keptCard.inner().attach(self._keptEmptySub);
+		self._keptCard.inner().attach(self._keptScroll);
+		self._keptCard.inner().attach(self._keptScrollTrack);
+		self._root.attach(self._keptHeading);
+		self._root.attach(self._keptCountPill.view());
+		self._root.attach(self._keptStalePill.view());
+		self._root.attach(self._keptCard.outer());
+
+		// Footnote + footer action bar
+		self._footnote = GUI.createLabel("");
+		self._footnote.setFont(12.0, false);
+		self._footnote.setSecondary(true);
+		self._footnote.setWrapping(true);
+		self._footerDivider = GUI.createPanel(StudioColors.divider(), 0.0);
+		string mod = DrivePlatform.primaryKeyLabel();
+		self._openButton = ActionButton("Open Folder", f"Open the Google Drive folder ({mod}+O)", ACTION_BUTTON_SECONDARY, 13.0, 102.0, 14.0);
+		self._pauseButton = ActionButton("Pause", f"Pause downloading kept folders ({mod}+P)", ACTION_BUTTON_SECONDARY, 13.0, 84.0, 14.0);
+		self._closeButton = ActionButton("Close", f"Close status window (Esc or {mod}+W)", ACTION_BUTTON_SECONDARY, 13.0, 76.0, 14.0);
+		self._root.attach(self._footnote);
+		self._root.attach(self._footerDivider);
+		self._root.attach(self._openButton.view());
+		self._root.attach(self._pauseButton.view());
+		self._root.attach(self._closeButton.view());
+
+		// Attach root to window BEFORE subscribing pointer/scroll events!
+		self._window.attachRoot(self._root);
+		self._recoveryButton.bindHover(actions);
+		self._heldPrev.bindHover(actions);
+		self._heldNext.bindHover(actions);
+		self._keepLocal.bindHover(actions);
+		self._allowDeletions.bindHover(actions);
+		self._openButton.bindHover(actions);
+		self._pauseButton.bindHover(actions);
+		self._closeButton.bindHover(actions);
+
+		self._recoveryButton.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_SIGN_IN), actions);
+		self._heldPrev.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_PREV_HELD_PAGE), actions);
+		self._heldNext.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_NEXT_HELD_PAGE), actions);
+		self._keepLocal.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_KEEP_LOCAL), actions);
+		self._allowDeletions.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_ALLOW_DELETIONS), actions);
+		self._openButton.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_OPEN_MOUNT), actions);
+		self._pauseButton.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_TOGGLE_PAUSE), actions);
+		self._closeButton.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_CLOSE), actions);
+
+		self._heldScroll.onOffsetChanged(HeldScrollObserver(self), actions);
+		self._keptScroll.onOffsetChanged(KeptScrollObserver(self), actions);
+
+		self._keys = StatusKeys(self);
+		self._window.onKey(self._keys, actions);
+		self._window.onStateChanged(StatusWindowResize(self), actions);
+
+		if (installMenu && GUI.hasSystemMenuBar()) { self.installMenuBar(progress); }
+
+		string initialHeldText = progress.held ? FileSystem.readText(HeldList.file(self._runtime)) : "";
+		Vector<HeldEntry> initialEntries = progress.held ? HeldList.read(self._runtime) : [];
+		self.applyState(progress, initialHeldText, initialEntries, true);
+
+		// Kick off usage walk asynchronously off the UI thread (zero constructor stall).
+		self.submitCommand("drive usage --save > /dev/null 2>&1");
+	}
+
+	private ILabel makeHeaderLabel(string title) {
+		var label = GUI.createLabel(title);
+		label.setFont(11.5, true);
+		label.setSecondary(true);
+		return label;
+	}
+
+	private void installMenuBar(DriveProgress progress) {
+		if (!GUI.hasSystemMenuBar()) { return; }
+		ICallbackRegistration? previous = self._menuBarReg;
+		self._menuBarReg = null;
+		if (previous != null) { previous.cancel(); }
+		bool canPause = progress.running && !progress.signInRefused;
+		string pauseTitle = progress.paused ? "Resume Downloads" : "Pause Downloads";
+		var file = Menu("File").add(1, "Open Drive Folder", true, false, KeyChord.parse("Primary+O")).addSeparator().add(2, "Close Window", true, false, KeyChord.parse("Primary+W"));
+		var sync = Menu("Sync").add(3, pauseTitle, canPause, false, KeyChord.parse("Primary+P")).add(4, "Refresh Status", true, false, KeyChord.parse("Primary+R"));
+		var bar = MenuBar("Google Drive").add(file).add(sync);
+		self._menuBarReg = GUI.setMenuBar(bar, StatusMenuDispatch(self), self._actions);
+	}
+
+	public IWindow window() { return self._window; }
+
+	public StatusKeys keyHandler() { return self._keys; }
+
+	public IButton openButton() { return self._openButton.button(); }
+
+	public IButton pauseButton() { return self._pauseButton.button(); }
+
+	public IButton closeButton() { return self._closeButton.button(); }
+
+	public IButton recoveryButton() { return self._recoveryButton.button(); }
+
+	public IButton keepLocalButton() { return self._keepLocal.button(); }
+
+	public IButton allowDeletionsButton() { return self._allowDeletions.button(); }
+
+	public IButton heldNextButton() { return self._heldNext.button(); }
+
+	public IButton heldPrevButton() { return self._heldPrev.button(); }
+
+	public int heldPageCount() { return (self._heldEntries.length + 49) / 50; }
+
+	public int heldVisibleRows() { return self._heldRowPool.length; }
+
+	private void submitCommand(string command) {
+		if (!self._enableCommands) { return; }
+		BackgroundJobExecutor? worker = self._worker;
+		if (worker == null) { return; }
+		worker.submit(BackgroundJobGeneration(1ULL), DriveStatusWork.forCommand(command), runDriveStatusJob);
+	}
+
+	public void triggerImmediateRefresh() {
+		if (!self._enableCommands) { return; }
+		BackgroundJobExecutor? worker = self._worker;
+		if (worker == null || self._refreshInFlight) { return; }
+		self._refreshInFlight = true;
+		BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(1ULL), DriveStatusWork.forRefresh(self._runtime, self._showHeld, false), runDriveStatusJob);
+		if (submitted.kind != BACKGROUND_JOB_SUBMITTED) { self._refreshInFlight = false; }
+	}
+
+	public void performAction(StatusActionKind action) {
+		if (action == STATUS_ACTION_OPEN_MOUNT) {
+			self.submitCommand(DrivePlatform.openFolderCommand(self._mount));
+		} else if (action == STATUS_ACTION_CLOSE) {
+			self._window.close();
+		} else if (action == STATUS_ACTION_TOGGLE_PAUSE) {
+			if (!self._current.running || self._current.signInRefused) { return; }
+			self.submitCommand("if drive progress | grep -q '^paused yes'; then drive unpause; else drive pause; fi > /dev/null 2>&1");
+		} else if (action == STATUS_ACTION_REFRESH) {
+			self.triggerImmediateRefresh();
+		} else if (action == STATUS_ACTION_SIGN_IN) {
+			if (self._recoveryIsSignIn) { self.submitCommand("drive auth > /dev/null 2>&1"); }
+			else { self.triggerImmediateRefresh(); }
+		} else if (action == STATUS_ACTION_KEEP_LOCAL) {
+			if (self._heldLocalCount <= 0) { return; }
+			self.submitCommand("drive keep > /dev/null 2>&1");
+		} else if (action == STATUS_ACTION_ALLOW_DELETIONS) {
+			self.confirmAllowDeletions();
+		} else if (action == STATUS_ACTION_PREV_HELD_PAGE) {
+			self.setHeldPage(self._heldPage - 1);
+		} else if (action == STATUS_ACTION_NEXT_HELD_PAGE) {
+			self.setHeldPage(self._heldPage + 1);
+		}
+	}
+
+	private @ui(blocking) void confirmAllowDeletions() {
+		int total = self._heldEntries.length;
+		string countText = total > 0 ? f"{DriveCount.words(total)} held {total == 1 ? "deletion" : "deletions"}" : "the held deletions";
+		string originDetail = total > 0 ? f" ({HeldList.summary(self._heldEntries)})" : "";
+		int chosen = self._window.confirm(f"Allow {countText}?", f"This will permanently carry out {countText}{originDetail}. Files deleted locally will be moved to Google Drive trash and files deleted on Drive will be removed here. Cancel keeps everything untouched.", ["Cancel", "Allow Deletions"]);
+		if (chosen == 1) { self.submitCommand("drive resume > /dev/null 2>&1"); }
+	}
+
+	public void openKeptFolder(string pinPath) {
+		string target = pinPath.isEmpty() ? self._mount : f"{self._mount}/{pinPath}";
+		self.submitCommand(DrivePlatform.openFolderCommand(target));
+	}
+
+	public void copyKeptFolderPath(string pinPath) {
+		string target = pinPath.isEmpty() ? self._mount : f"{self._mount}/{pinPath}";
+		self.submitCommand(DrivePlatform.copyTextCommand(target));
+	}
+
+	public @ui(blocking) void confirmUnpinFolder(string pinPath) {
+		if (pinPath.isEmpty()) { return; }
+		int chosen = self._window.confirm(f"Stop Keeping \"{pinPath}\" Offline?", "Google Drive will keep your files in the cloud and download them on demand when opened. Existing local copies may be reclaimed to free disk space.", ["Cancel", "Stop Keeping Offline"]);
+		if (chosen == 1) {
+			self.submitCommand("drive unpin " + ShellWords.quote(pinPath) + " > /dev/null 2>&1");
+		}
+	}
+
+	public void showKeptContextMenu(KeptRowView row, double x, double y) {
+		if (!GUI.hasNativeContextMenus()) { return; }
+		string pinPath = row.pinPath();
+		var menu = Menu().add(1, "Open Folder", row.isHere()).add(2, "Copy Path", true);
+		if (!pinPath.isEmpty()) {
+			menu.addSeparator().add(3, "Stop Keeping Offline\u2026", true);
+		}
+		GUI.showContextMenu(row.panel(), x, y, menu, KeptRowContextHandler(self, pinPath), self._contextScope);
+	}
+
+	public bool scrollHeldBy(double deltaY) {
+		if (!self._showHeld || self._heldContentH <= self._heldViewportH) { return false; }
+		double next = Math.maxDouble(0.0, Math.minDouble(self._heldContentH - self._heldViewportH, self._heldScroll.scrollOffset() + deltaY));
+		self._heldScroll.scrollTo(next);
+		self.updateHeldScrollThumb();
+		return true;
+	}
+
+	public bool scrollHeldPage(double direction) { return self.scrollHeldBy(direction * Math.maxDouble(28.0, self._heldViewportH - 28.0)); }
+
+	public void setHeldPage(int page) {
+		int pages = self.heldPageCount();
+		if (pages <= 0) { page = 0; }
+		else if (page < 0) { page = 0; }
+		else if (page >= pages) { page = pages - 1; }
+		if (page == self._heldPage && self._heldRowPool.length > 0) { return; }
+		self._heldPage = page;
+		self.bindHeldPageRows(self.heldPathColumnWidth(self._windowW));
+		self._heldScroll.scrollTo(0.0);
+		self.layout(self._windowW, self._windowH);
+	}
+
+	private double heldPathColumnWidth(double windowW) {
+		double innerW = Math.maxDouble(400.0, windowW - 42.0);
+		double fixedW = 72.0 + 114.0 + 114.0 + 74.0 + 74.0 + 10.0;
+		return Math.maxDouble(140.0, innerW - fixedW);
+	}
+
+	// Populates up to 50 pooled HeldRowViews for the current page in O(N) with zero leaked views.
+	private void bindHeldPageRows(double pathW) {
+		int total = self._heldEntries.length;
+		int start = self._heldPage * 50;
+		if (start >= total) {
+			self._heldPage = 0;
+			start = 0;
+		}
+		int count = total - start;
+		if (count > 50) { count = 50; }
+		while (self._heldRowPool.length < count) {
+			var row = HeldRowView();
+			self._heldListContainer.attach(row.view());
+			row.bindHover(self._actions);
+			self._heldRowPool.push(row);
+		}
+		for (int index = 0; index < count; index++) {
+			HeldRowView row = self._heldRowPool.get(index);
+			row.bind(self._heldEntries.get(start + index), index, pathW);
+			row.setVisible(true);
+		}
+		for (int index = count; index < self._heldRowPool.length; index++) {
+			self._heldRowPool.get(index).setVisible(false);
+		}
+		self._heldContentH = (double)count * 28.0;
+
+		bool hasPages = total > 50;
+		int end = start + count;
+		self._heldPrev.setVisible(hasPages);
+		self._heldNext.setVisible(hasPages);
+		self._heldPrev.setEnabled(self._heldPage > 0);
+		self._heldNext.setEnabled(end < total);
+		if (hasPages) {
+			int remaining = total - end;
+			int nextBatch = remaining > 50 ? 50 : remaining;
+			self._heldNext.setTitle(nextBatch > 0 ? f"Show next {nextBatch}" : "Show next 50");
+			self._heldFooterNote.setText(f"Showing {DriveCount.words(start + 1)} to {DriveCount.words(end)} of {DriveCount.words(total)}");
+		} else if (self._heldLocalCount > 0) {
+			self._heldFooterNote.setText("Local deletions can be restored without losing files.");
+		} else if (total > 0) {
+			self._heldFooterNote.setText("Deleted on Drive. Files still exist on this computer.");
+		} else {
+			self._heldFooterNote.setText("Waiting for the deletion list from the engine\u2026");
+		}
+	}
+
+	// Reconciles pooled kept-folder row views in place when progress.pins changes; zero churn on live transitions.
+	private void reconcileKeptRows(Vector<DrivePin> pins, bool dimmed) {
+		self._keptPinCount = pins.length;
+		while (self._keptRows.length < pins.length) {
+			var row = KeptRowView(self);
+			self._keptRowsContainer.attach(row.view());
+			row.bindEvents();
+			self._keptRows.push(row);
+		}
+		for (int index = 0; index < pins.length; index++) {
+			KeptRowView row = self._keptRows.get(index);
+			row.setVisible(true);
+			row.update(pins.get(index), dimmed, index > 0);
+		}
+		for (int index = pins.length; index < self._keptRows.length; index++) {
+			self._keptRows.get(index).setVisible(false);
+		}
+		// Trim excess pooled rows only if pool grew very large (always detach + close cleanly).
+		while (self._keptRows.length > pins.length && self._keptRows.length > 16) {
+			int last = self._keptRows.length - 1;
+			KeptRowView removed = self._keptRows.get(last);
+			self._keptRows.remove(last);
+			self._keptRowsContainer.detach(removed.view());
+			removed.closeDetached();
+		}
+		self._keptContentH = (double)pins.length * 52.0;
+	}
+
+	private void applyHeaderSemantics(DriveProgress progress) {
+		string state = progress.state();
+		self._headline.setText(progress.headline());
+		bool spinning = state == "syncing";
+		self._syncSpinner.setVisible(spinning);
+		self._syncSpinner.setRunning(spinning);
+		self._statusDot.setVisible(!spinning);
+
+		if (state == "synced") {
+			self._statusDot.setFill(StudioColors.green());
+			self._statusPill.setBadge("Synced", StudioColors.greenPillBorder(), StudioColors.greenPillBg());
+		} else if (state == "syncing") {
+			self._statusDot.setFill(StudioColors.blue());
+			int pct = progress.percent();
+			string pill = pct >= 0 ? f"{pct}%" : "Active";
+			self._statusPill.setBadge(pill, StudioColors.bluePillBorder(), StudioColors.bluePillBg());
+		} else if (state == "paused") {
+			self._statusDot.setFill(StudioColors.muted());
+			self._statusPill.setBadge("Paused", StudioColors.mutedPillBorder(), StudioColors.mutedPillBg(), true);
+		} else if (state == "offline") {
+			self._statusDot.setFill(StudioColors.muted());
+			self._statusPill.setBadge("Offline", StudioColors.mutedPillBorder(), StudioColors.mutedPillBg(), true);
+		} else if (state == "stopped") {
+			self._statusDot.setFill(StudioColors.red());
+			self._statusPill.setBadge("Stopped", StudioColors.redPillBorder(), StudioColors.redPillBg());
+		} else if (progress.signInRefused) {
+			self._statusDot.setFill(StudioColors.red());
+			self._statusPill.setBadge("Action needed", StudioColors.redPillBorder(), StudioColors.redPillBg());
+		} else {
+			self._statusDot.setFill(StudioColors.amber());
+			if (progress.held) {
+				string badge = self._heldEntries.length > 0 ? f"{DriveCount.words(self._heldEntries.length)} held" : "Review needed";
+				self._statusPill.setBadge(badge, StudioColors.amberPillBorder(), StudioColors.amberPillBg());
+			} else if (progress.diskFull) {
+				self._statusPill.setBadge("Disk full", StudioColors.amberPillBorder(), StudioColors.amberPillBg());
+			} else if (progress.driveFull) {
+				self._statusPill.setBadge("Drive full", StudioColors.amberPillBorder(), StudioColors.amberPillBg());
+			} else {
+				self._statusPill.setBadge("Volume offline", StudioColors.amberPillBorder(), StudioColors.amberPillBg());
+			}
+		}
+
+		// Subtitle copy: honest empty state when synced with 0 pins.
+		string detail = progress.detail();
+		if (state == "synced") {
+			if (progress.pins.length == 0) {
+				if (progress.cacheLimit > 0LL) { detail = f"Files stream on demand when opened and free up space beyond {DriveSize.words(progress.cacheLimit)}."; }
+				else { detail = "Files stream on demand when opened."; }
+			} else {
+				detail = "Everything in your kept folders is up to date on this computer.";
+			}
+		} else if (state == "paused" && !detail.isEmpty()) {
+			detail = f"Downloads paused \u00b7 {detail}";
+		}
+		self._detail.setText(detail);
+	}
+
+	// Updates every control and layout section dynamically without reopening the window.
+	public void applyState(DriveProgress progress, string heldText, Vector<HeldEntry> entries, bool allowAutoFit = true) {
+		bool prevHeld = self._current.held;
+		bool prevPaused = self._current.paused;
+		bool prevCanPause = self._current.running && !self._current.signInRefused;
+		self._current = progress;
+
+		// Held deletions state
+		if (progress.held) {
+			self._heldClearedNotice = false;
+			self._showHeld = true;
+			if (heldText != self._listedHeldText || entries.length != self._heldEntries.length) {
+				self._listedHeldText = heldText;
+				self._heldEntries = entries;
+				self._heldLocalCount = HeldList.localCount(entries);
+				self._heldPage = 0;
+				self.bindHeldPageRows(self.heldPathColumnWidth(self._windowW));
+				self._heldScroll.scrollTo(0.0);
+			}
+			self._heldSummary.setText(entries.length > 0 ? HeldList.summary(entries) : "Listing held deletions\u2026");
+			self._keepLocal.setVisible(self._heldLocalCount > 0);
+			self._keepLocal.setEnabled(self._heldLocalCount > 0);
+			self._allowDeletions.setVisible(true);
+			self._allowDeletions.setEnabled(true);
+		} else {
+			if (prevHeld) { self._heldClearedNotice = true; }
+			self._showHeld = false;
+			self._heldEntries = [];
+			self._heldLocalCount = 0;
+			self._listedHeldText = "\n";
+		}
+
+		self._heldHeading.setVisible(self._showHeld);
+		self._heldSummary.setVisible(self._showHeld);
+		self._heldCard.setVisible(self._showHeld);
+
+		self.applyHeaderSemantics(progress);
+
+		// Syncing / Paused progress card
+		string state = progress.state();
+		self._showProgress = state == "syncing" || (state == "paused" && progress.files > 0);
+		self._progressPaused = state == "paused";
+		self._progressPercent = progress.downloadPercent();
+		self._currentPath = progress.current;
+		self._progressCard.setVisible(self._showProgress);
+		if (self._showProgress) {
+			self._progressFill.setFill(self._progressPaused ? StudioColors.pausedBar() : StudioColors.blue());
+			self._progressPct.setText(self._progressPercent >= 0 ? f"{self._progressPercent}%" : (self._progressPaused ? "Paused" : "\u2026"));
+			self._progressPct.setSecondary(self._progressPaused);
+			bool hasCurrent = !self._currentPath.isEmpty();
+			self._currentFile.setVisible(hasCurrent);
+			self._currentFileTip.setVisible(hasCurrent);
+			if (hasCurrent) {
+				string verb = self._progressPaused ? "Paused" : (progress.files == 0 && progress.sending > 0 ? "Uploading" : "Downloading");
+				self._currentFile.setText(f"{verb}: {self._currentPath}");
+				self._currentFileTip.setToolTip(self._currentPath);
+			}
+		}
+
+		// Recovery banner for Sign-in Required and Engine Stopped
+		self._showRecovery = !progress.running || progress.signInRefused;
+		self._recoveryIsSignIn = progress.running && progress.signInRefused;
+		self._recoveryCard.setVisible(self._showRecovery);
+		if (self._showRecovery) {
+			if (self._recoveryIsSignIn) {
+				self._recoveryText.setText("Open your browser to sign back in to Google Drive and resume syncing.");
+				self._recoveryButton.setTitle("Sign In\u2026");
+				self._recoveryButton.setToolTip("Open browser sign-in via drive auth");
+			} else {
+				self._recoveryText.setText("Check that the background sync engine is running, then check again.");
+				self._recoveryButton.setTitle("Retry");
+				self._recoveryButton.setToolTip("Re-check sync engine status now");
+			}
+		}
+
+		// Kept folders card
+		self._keptDimmed = !progress.running || progress.signInRefused;
+		self._keptCard.setColors(self._keptDimmed ? StudioColors.cardBorderDimmed() : StudioColors.cardBorder(), self._keptDimmed ? StudioColors.cardDimmed() : StudioColors.card());
+		self._keptCountPill.setBadge(f"{progress.pins.length}", StudioColors.mutedPillBorder(), StudioColors.mutedPillBg(), true);
+		self._keptStalePill.setVisible(self._keptDimmed);
+		self.reconcileKeptRows(progress.pins, self._keptDimmed);
+		bool hasPins = progress.pins.length > 0;
+		self._keptEmptyLabel.setVisible(!hasPins);
+		self._keptEmptySub.setVisible(!hasPins);
+		self._keptScroll.setVisible(hasPins);
+
+		// Footnote
+		if (hasPins) {
+			string limit = progress.cacheLimit > 0LL ? f"On-demand streaming beyond {DriveSize.words(progress.cacheLimit)} \u00b7 " : "On-demand streaming \u00b7 ";
+			self._footnote.setText(f"{limit}{DriveCount.words(progress.folders)} folders at {self._mount}");
+		} else {
+			self._footnote.setText(f"{DriveCount.words(progress.folders)} folders in Google Drive \u00b7 {self._mount}");
+		}
+
+		// Footer buttons: disable Pause when engine stopped or sign-in refused (zero dead clicks)
+		bool canPause = progress.running && !progress.signInRefused;
+		string mod = DrivePlatform.primaryKeyLabel();
+		self._pauseButton.setTitle(progress.paused ? "Resume" : "Pause");
+		self._pauseButton.setEnabled(canPause);
+		if (!progress.running) { self._pauseButton.setToolTip("Unavailable while the sync engine is stopped"); }
+		else if (progress.signInRefused) { self._pauseButton.setToolTip("Sign in first to pause or resume downloads"); }
+		else if (progress.paused) { self._pauseButton.setToolTip(f"Resume downloading kept folders ({mod}+P)"); }
+		else { self._pauseButton.setToolTip(f"Pause downloading kept folders ({mod}+P)"); }
+
+		if (self._menuBarReg != null && (prevPaused != progress.paused || prevCanPause != canPause)) {
+			self.installMenuBar(progress);
+		}
+
+		// Mode transition min-size & responsive auto-fit
+		bool modeChanged = self._showHeld != self._wasHeldMode;
+		if (modeChanged) {
+			self._wasHeldMode = self._showHeld;
+			self._window.setMinimumContentSize(self._showHeld ? 680.0 : 480.0, self._showHeld ? 460.0 : 320.0);
+			self._userResized = false;
+		}
+
+		double targetW = self._windowW;
+		if (modeChanged) { targetW = self._showHeld ? 860.0 : 520.0; }
+		double minW = self._showHeld ? 680.0 : 480.0;
+		double minH = self._showHeld ? 460.0 : 320.0;
+		if (targetW < minW) { targetW = minW; }
+
+		if (allowAutoFit && !self._userResized) {
+			double idealH = Math.maxDouble(minH, self.computeIdealHeight(targetW));
+			if (Math.absDouble(targetW - self._windowW) > 0.5 || Math.absDouble(idealH - self._windowH) > 0.5) {
+				self._inProgrammaticResize = true;
+				self._windowW = targetW;
+				self._windowH = idealH;
+				self._window.setContentSize(targetW, idealH);
+				self._inProgrammaticResize = false;
+			}
+		}
+		self.layout(self._windowW, self._windowH);
+	}
+
+	public void onWindowResized(double width, double height) {
+		if (self._inProgrammaticResize) { return; }
+		self._userResized = true;
+		self._windowW = width;
+		self._windowH = height;
+		self.layout(width, height);
+	}
+
+	public void setWindowSize(double width, double height) {
+		double minW = self._showHeld ? 680.0 : 480.0;
+		double minH = self._showHeld ? 460.0 : 320.0;
+		double clampedW = Math.maxDouble(minW, width);
+		double clampedH = Math.maxDouble(minH, height);
+		self._userResized = true;
+		self._inProgrammaticResize = true;
+		self._window.setContentSize(clampedW, clampedH);
+		self._inProgrammaticResize = false;
+		self._windowW = Math.maxDouble(minW, self._window.contentWidth());
+		self._windowH = Math.maxDouble(minH, self._window.contentHeight());
+		self.layout(self._windowW, self._windowH);
+	}
+
+	private double computeIdealHeight(double width) {
+		double pad = 20.0;
+		double contentW = Math.maxDouble(240.0, width - pad * 2.0);
+		double y = pad;
+
+		// Header row + wrapped subtitle
+		y += 26.0 + 6.0;
+		y += PathFormat.measureWrappedHeight(self._detail, contentW, 18.0);
+
+		// Progress card
+		if (self._showProgress) {
+			bool hasCurrent = !self._currentPath.isEmpty();
+			double progH = hasCurrent ? 64.0 : 42.0;
+			y += 12.0 + progH;
+		}
+
+		// Recovery banner
+		if (self._showRecovery) {
+			double btnW = self._recoveryButton.fittingWidth();
+			double textW = Math.maxDouble(140.0, contentW - 26.0 - btnW - 12.0);
+			double textH = PathFormat.measureWrappedHeight(self._recoveryText, textW, 18.0);
+			double bannerH = Math.maxDouble(54.0, textH + 24.0);
+			y += 12.0 + bannerH;
+		}
+
+		// Held deletions panel
+		if (self._showHeld) {
+			y += 16.0 + 20.0 + 8.0;
+			int pageRows = self._heldEntries.length - self._heldPage * 50;
+			if (pageRows > 50) { pageRows = 50; }
+			if (pageRows < 1) { pageRows = 1; }
+			int visibleRows = pageRows > 8 ? 8 : pageRows;
+			double cardH = 2.0 + 28.0 + 1.0 + (double)visibleRows * 28.0 + 1.0 + 44.0;
+			y += cardH;
+		}
+
+		// Kept folders section
+		y += 16.0 + 22.0 + 8.0;
+		int pinCount = self._keptPinCount;
+		double keptInnerH = pinCount == 0 ? 74.0 : (double)(pinCount > 4 ? 4 : pinCount) * 52.0;
+		y += keptInnerH + 2.0;
+
+		// Footnote
+		y += 12.0 + PathFormat.measureWrappedHeight(self._footnote, contentW, 16.0);
+
+		// Footer hairline + buttons + bottom padding
+		y += 14.0 + 1.0 + 12.0 + 32.0 + 16.0;
+		return Math.ceilDouble(y);
+	}
+
+	public void layout(double width, double height) {
+		if (width <= 0.0 || height <= 0.0) { return; }
+		self._root.arrange(0.0, 0.0, width, height);
+
+		bool compact = (!self._showHeld && height <= 345.0) || (self._showHeld && height <= 500.0);
+		double pad = compact ? 16.0 : 20.0;
+		double sectionGap = compact ? 10.0 : 16.0;
+		double contentW = Math.maxDouble(240.0, width - pad * 2.0);
+		double y = pad;
+
+		// 1. Semantic Status Header
+		double pillW = self._statusPill.fittingWidth(10.0, 62.0);
+		self._statusPill.arrange(width - pad - pillW, y + 2.0, pillW, 22.0);
+
+		double headlineX = pad;
+		if (self._syncSpinner.isVisible()) {
+			self._syncSpinner.arrange(pad, y + 5.0, 16.0, 16.0);
+			headlineX = pad + 24.0;
+		} else {
+			self._statusDot.arrange(pad, y + 8.0, 10.0, 10.0);
+			headlineX = pad + 18.0;
+		}
+		self._headline.arrange(headlineX, y, Math.maxDouble(100.0, width - pad - pillW - 10.0 - headlineX), 24.0);
+		y += 26.0 + (compact ? 4.0 : 6.0);
+
+		double detailH = PathFormat.measureWrappedHeight(self._detail, contentW, 18.0);
+		self._detail.arrange(pad, y, contentW, detailH);
+		y += detailH;
+
+		// 2. Syncing / Paused Progress Strip
+		if (self._showProgress) {
+			y += compact ? 10.0 : 12.0;
+			bool hasCurrent = !self._currentPath.isEmpty();
+			double progH = hasCurrent ? 64.0 : 42.0;
+			self._progressCard.arrange(pad, y, contentW, progH);
+			double innerW = Math.maxDouble(120.0, contentW - 2.0);
+			double pctW = 46.0;
+			double trackX = 12.0;
+			double trackW = Math.maxDouble(80.0, innerW - 24.0 - pctW - 8.0);
+			self._progressTrack.arrange(trackX, 17.0, trackW, 6.0);
+			double frac = self._progressPercent >= 0 ? (double)self._progressPercent / 100.0 : 0.25;
+			if (frac < 0.0) { frac = 0.0; }
+			if (frac > 1.0) { frac = 1.0; }
+			double fillW = frac > 0.0 ? Math.maxDouble(6.0, Math.floorDouble(trackW * frac)) : 0.0;
+			self._progressFill.arrange(0.0, 0.0, fillW, 6.0);
+			double pctTextW = Math.minDouble(pctW, Math.ceilDouble(self._progressPct.fittingWidth()));
+			self._progressPct.arrange(innerW - 12.0 - pctTextW, 12.0, pctTextW, 16.0);
+			if (hasCurrent) {
+				self._currentFile.arrange(12.0, 36.0, Math.maxDouble(80.0, innerW - 24.0), 16.0);
+				self._currentFileTip.arrange(12.0, 34.0, Math.maxDouble(80.0, innerW - 24.0), 20.0);
+			}
+			y += progH;
+		}
+
+		// 2b. Recovery Banner
+		if (self._showRecovery) {
+			y += compact ? 10.0 : 12.0;
+			double btnW = self._recoveryButton.fittingWidth();
+			double innerW = Math.maxDouble(120.0, contentW - 2.0);
+			double textW = Math.maxDouble(140.0, innerW - 24.0 - btnW - 12.0);
+			double textH = PathFormat.measureWrappedHeight(self._recoveryText, textW, 18.0);
+			double bannerH = Math.maxDouble(54.0, textH + 24.0);
+			self._recoveryCard.arrange(pad, y, contentW, bannerH);
+			double innerH = bannerH - 2.0;
+			self._recoveryText.arrange(12.0, Math.floorDouble((innerH - textH) / 2.0), textW, textH);
+			self._recoveryButton.arrange(innerW - 12.0 - btnW, Math.floorDouble((innerH - 30.0) / 2.0), btnW, 30.0);
+			y += bannerH;
+		}
+
+		// Precompute bottom chrome (footer + footnote + kept section) so held table flexes cleanly with ZERO overlap!
+		double footerBottomPad = compact ? 12.0 : 16.0;
+		double footerTopPad = compact ? 10.0 : 12.0;
+		double footerH = 1.0 + footerTopPad + 32.0 + footerBottomPad;
+		double footerDividerY = height - footerH;
+		double footH = PathFormat.measureWrappedHeight(self._footnote, contentW, 16.0);
+		double footGapBelow = compact ? 10.0 : 14.0;
+		double footGapAbove = compact ? 8.0 : 12.0;
+		double footY = footerDividerY - footGapBelow - footH;
+
+		int pinCount = self._keptPinCount;
+		double maxKeptInnerH = pinCount == 0 ? 74.0 : (double)(pinCount > 4 ? 4 : pinCount) * 52.0;
+
+		// 3. Held Deletions Table (strict integer multiple of 28 px viewport height, never collides with Kept card!)
+		if (self._showHeld) {
+			y += sectionGap;
+			double headW = Math.ceilDouble(self._heldHeading.fittingWidth());
+			self._heldHeading.arrange(pad, y, headW, 18.0);
+			double sumX = pad + headW + 10.0;
+			self._heldSummary.arrange(sumX, y + 1.0, Math.maxDouble(80.0, width - pad - sumX), 17.0);
+			y += 20.0 + (compact ? 6.0 : 8.0);
+
+			// Reserve exact room for Kept Folders header + at least 1 kept row (54 px) + footnote gap.
+			double minKeptInner = pinCount == 0 ? 54.0 : (compact ? 52.0 : (pinCount > 2 ? 104.0 : (double)pinCount * 52.0));
+			double minKeptBlock = sectionGap + 22.0 + (compact ? 6.0 : 8.0) + minKeptInner + 2.0 + footGapAbove;
+			double heldChromeH = 2.0 + 28.0 + 1.0 + 1.0 + 44.0;
+			double availScrollH = Math.maxDouble(84.0, footY - minKeptBlock - y - heldChromeH);
+			int pageRows = self._heldEntries.length - self._heldPage * 50;
+			if (pageRows > 50) { pageRows = 50; }
+			if (pageRows < 1) { pageRows = 1; }
+			int maxFitRows = (int)Math.floorDouble(availScrollH / 28.0);
+			if (maxFitRows < 3) { maxFitRows = 3; }
+			int visibleRows = pageRows < maxFitRows ? pageRows : maxFitRows;
+			if (visibleRows < 1) { visibleRows = 1; }
+			self._heldViewportH = (double)visibleRows * 28.0;
+
+			double cardH = heldChromeH + self._heldViewportH;
+			self._heldCard.arrange(pad, y, contentW, cardH);
+
+			double innerW = Math.maxDouble(200.0, contentW - 2.0);
+			double originW = 72.0;
+			double modW = 114.0;
+			double nowW = 114.0;
+			double sizeW = 74.0;
+			double nowSizeW = 74.0;
+			double scrollReserve = self._heldContentH > self._heldViewportH ? 14.0 : 0.0;
+			double rowTotalW = Math.maxDouble(200.0, innerW - scrollReserve);
+			double pathW = Math.maxDouble(136.0, rowTotalW - (originW + modW + nowW + sizeW + nowSizeW));
+
+			// Fixed header bar
+			self._heldHeaderBar.arrange(0.0, 0.0, innerW, 28.0);
+			double hx = 12.0;
+			self._colPath.arrange(hx, 6.0, Math.maxDouble(40.0, pathW - 8.0), 16.0);
+			hx += pathW;
+			self._colOrigin.arrange(hx, 6.0, originW, 16.0);
+			hx += originW;
+			self._colWasWhen.arrange(hx + 4.0, 6.0, modW - 8.0, 16.0);
+			hx += modW;
+			self._colNowWhen.arrange(hx + 4.0, 6.0, nowW - 8.0, 16.0);
+			hx += nowW;
+			double sHeaderW = Math.ceilDouble(self._colWasSize.fittingWidth());
+			self._colWasSize.arrange(hx + sizeW - 8.0 - sHeaderW, 6.0, sHeaderW, 16.0);
+			hx += sizeW;
+			double nsHeaderW = Math.ceilDouble(self._colNowSize.fittingWidth());
+			self._colNowSize.arrange(hx + nowSizeW - 10.0 - nsHeaderW, 6.0, nsHeaderW, 16.0);
+
+			self._heldHeaderDivider.arrange(0.0, 28.0, innerW, 1.0);
+
+			// Scroll viewport (exact integer multiple of 28 px)
+			self._heldScroll.arrange(0.0, 29.0, innerW, self._heldViewportH);
+			double contentH = Math.maxDouble(self._heldViewportH, self._heldContentH);
+			self._heldScroll.setContentSize(innerW, contentH);
+			self._heldListContainer.arrange(0.0, 0.0, innerW, contentH);
+
+			int start = self._heldPage * 50;
+			int count = self._heldEntries.length - start;
+			if (count > 50) { count = 50; }
+			if (count < 0) { count = 0; }
+			for (int index = 0; index < count && index < self._heldRowPool.length; index++) {
+				self._heldRowPool.get(index).arrange((double)index * 28.0, rowTotalW, pathW, originW, modW, nowW, sizeW, nowSizeW);
+			}
+
+			// Custom visible vertical scroll indicator when overflowing
+			bool heldOverflows = self._heldContentH > self._heldViewportH + 0.5;
+			self._heldScrollTrack.setVisible(heldOverflows);
+			if (heldOverflows) {
+				self._heldScrollTrack.arrange(innerW - 9.0, 31.0, 6.0, Math.maxDouble(16.0, self._heldViewportH - 4.0));
+				self.updateHeldScrollThumb();
+			}
+
+			// Held card footer strip (pagination + Keep Local Files + Allow Deletions…)
+			double footerTop = 29.0 + self._heldViewportH;
+			self._heldFooterDivider.arrange(0.0, footerTop, innerW, 1.0);
+			self._heldFooterBar.arrange(0.0, footerTop + 1.0, innerW, 44.0);
+
+			double allowW = self._allowDeletions.fittingWidth();
+			double rightX = innerW - 12.0 - allowW;
+			self._allowDeletions.arrange(rightX, 7.0, allowW, 30.0);
+			if (self._heldLocalCount > 0) {
+				double keepW = self._keepLocal.fittingWidth();
+				rightX -= 8.0 + keepW;
+				self._keepLocal.arrange(rightX, 7.0, keepW, 30.0);
+			}
+
+			double leftX = 12.0;
+			if (self._heldEntries.length > 50) {
+				double prevW = self._heldPrev.fittingWidth();
+				double nextW = self._heldNext.fittingWidth();
+				self._heldPrev.arrange(leftX, 8.0, prevW, 28.0);
+				leftX += prevW + 6.0;
+				self._heldNext.arrange(leftX, 8.0, nextW, 28.0);
+				leftX += nextW + 10.0;
+			}
+			double noteAvailW = Math.maxDouble(0.0, rightX - 10.0 - leftX);
+			self._heldFooterNote.setVisible(noteAvailW >= 90.0);
+			if (noteAvailW >= 90.0) { self._heldFooterNote.arrange(leftX, 14.0, noteAvailW, 16.0); }
+
+			y += cardH;
+		}
+
+		// 4. Kept Folders Card
+		y += sectionGap;
+		double keptHeadW = Math.ceilDouble(self._keptHeading.fittingWidth());
+		self._keptHeading.arrange(pad, y + 2.0, keptHeadW, 18.0);
+		double countPillW = self._keptCountPill.fittingWidth(7.0, 26.0);
+		self._keptCountPill.arrange(pad + keptHeadW + 8.0, y + 1.0, countPillW, 20.0);
+		if (self._keptDimmed) {
+			double staleW = self._keptStalePill.fittingWidth(9.0, 120.0);
+			self._keptStalePill.arrange(width - pad - staleW, y + 1.0, staleW, 20.0);
+		}
+		y += 22.0 + (compact ? 6.0 : 8.0);
+
+		double availKeptH = Math.maxDouble(54.0, footY - footGapAbove - y);
+		double keptInnerH = Math.minDouble(maxKeptInnerH, Math.maxDouble(52.0, availKeptH - 2.0));
+		if (pinCount > 0) {
+			int fitKept = (int)Math.floorDouble(keptInnerH / 52.0);
+			if (fitKept < 1) { fitKept = 1; }
+			if (fitKept > pinCount) { fitKept = pinCount; }
+			keptInnerH = (double)fitKept * 52.0;
+		} else {
+			keptInnerH = Math.minDouble(Math.maxDouble(74.0, availKeptH - 2.0), 104.0);
+		}
+		self._keptViewportH = keptInnerH;
+		self._keptCard.arrange(pad, y, contentW, keptInnerH + 2.0);
+		double keptInnerW = Math.maxDouble(120.0, contentW - 2.0);
+
+		if (pinCount == 0) {
+			double subW = Math.maxDouble(80.0, keptInnerW - 28.0);
+			double subH = PathFormat.measureWrappedHeight(self._keptEmptySub, subW, 16.0);
+			double blockH = 18.0 + 5.0 + subH;
+			double topY = Math.floorDouble((keptInnerH - blockH) / 2.0);
+			self._keptEmptyLabel.arrange(14.0, topY, subW, 18.0);
+			self._keptEmptySub.arrange(14.0, topY + 23.0, subW, subH);
+			self._keptScrollTrack.setVisible(false);
+		} else {
+			bool keptOverflows = self._keptContentH > self._keptViewportH + 0.5;
+			double rowW = keptOverflows ? Math.maxDouble(120.0, keptInnerW - 14.0) : keptInnerW;
+			self._keptScroll.arrange(0.0, 0.0, keptInnerW, self._keptViewportH);
+			double contentH = Math.maxDouble(self._keptViewportH, self._keptContentH);
+			self._keptScroll.setContentSize(keptInnerW, contentH);
+			self._keptRowsContainer.arrange(0.0, 0.0, keptInnerW, contentH);
+			for (int index = 0; index < pinCount && index < self._keptRows.length; index++) {
+				self._keptRows.get(index).arrange((double)index * 52.0, rowW);
+			}
+			self._keptScrollTrack.setVisible(keptOverflows);
+			if (keptOverflows) {
+				self._keptScrollTrack.arrange(keptInnerW - 9.0, 2.0, 6.0, Math.maxDouble(16.0, self._keptViewportH - 4.0));
+				self.updateKeptScrollThumb();
+			}
+		}
+
+		// 5. Footnote (never overlaps kept card)
+		double keptBottom = y + keptInnerH + 2.0;
+		bool showFootnote = keptBottom + footGapAbove + footH <= footerDividerY - 4.0;
+		self._footnote.setVisible(showFootnote);
+		if (showFootnote) {
+			self._footnote.arrange(pad, footY, contentW, footH);
+		}
+
+		// 6. Footer Action Bar
+		self._footerDivider.arrange(pad, footerDividerY, contentW, 1.0);
+		double btnY = footerDividerY + 1.0 + footerTopPad;
+		double btnH = 32.0;
+		double openW = self._openButton.fittingWidth();
+		double pauseW = self._pauseButton.fittingWidth();
+		double closeW = self._closeButton.fittingWidth();
+		self._openButton.arrange(pad, btnY, openW, btnH);
+		self._pauseButton.arrange(pad + openW + 8.0, btnY, pauseW, btnH);
+		self._closeButton.arrange(width - pad - closeW, btnY, closeW, btnH);
+	}
+
+	public void updateHeldScrollThumb() {
+		if (self._heldContentH <= self._heldViewportH + 0.5) { return; }
+		double trackH = Math.maxDouble(16.0, self._heldViewportH - 4.0);
+		double ratio = self._heldViewportH / self._heldContentH;
+		double thumbH = Math.maxDouble(22.0, Math.floorDouble(trackH * ratio));
+		double maxOffset = Math.maxDouble(1.0, self._heldContentH - self._heldViewportH);
+		double progress = Math.maxDouble(0.0, Math.minDouble(1.0, self._heldScroll.scrollOffset() / maxOffset));
+		double thumbY = Math.floorDouble((trackH - thumbH) * progress);
+		self._heldScrollThumb.arrange(0.0, thumbY, 6.0, thumbH);
+	}
+
+	public void updateKeptScrollThumb() {
+		if (self._keptContentH <= self._keptViewportH + 0.5) { return; }
+		double trackH = Math.maxDouble(16.0, self._keptViewportH - 4.0);
+		double ratio = self._keptViewportH / self._keptContentH;
+		double thumbH = Math.maxDouble(22.0, Math.floorDouble(trackH * ratio));
+		double maxOffset = Math.maxDouble(1.0, self._keptContentH - self._keptViewportH);
+		double progress = Math.maxDouble(0.0, Math.minDouble(1.0, self._keptScroll.scrollOffset() / maxOffset));
+		double thumbY = Math.floorDouble((trackH - thumbH) * progress);
+		self._keptScrollThumb.arrange(0.0, thumbY, 6.0, thumbH);
+	}
+
+	public void open() {
+		self._window.show();
+		self._timer = GUI.postAfter(1.0, self);
+	}
+
+	public void close() {
+		self._contextScope.cancel();
+		self._syncSpinner.setRunning(false);
+		for row in self._keptRows { row.scope().cancel(); }
+		BackgroundJobExecutor? worker = self._worker;
+		self._worker = null;
+		if (worker != null) { worker.close(BACKGROUND_JOBS_CANCEL_PENDING); }
+	}
+
+	private void drainWorker() {
+		BackgroundJobExecutor? worker = self._worker;
+		if (worker == null) { return; }
+		while (true) {
+			BackgroundJobPoll polled = worker.poll();
+			if (polled.kind != BACKGROUND_JOB_POLL_READY || polled.completion == null) { break; }
+			DriveStatusWork job = (DriveStatusWork)polled.completion.work();
+			if (job.kind != DRIVE_STATUS_JOB_REFRESH) { continue; }
+			self._refreshInFlight = false;
+			DriveProgress? progress = job.progress;
+			if (progress != null) { self.applyState(progress, job.heldText, job.entries, true); }
+		}
+	}
+
+	public void run() {
+		if (!self._window.isOpen()) {
+			GUI.requestQuit();
+			return;
+		}
+		self.drainWorker();
+		BackgroundJobExecutor? worker = self._worker;
+		if (worker != null && !self._refreshInFlight) {
+			bool loadHeld = self._showHeld || self._current.held;
+			bool triggerHeld = loadHeld && self._ticks % 20 == 0;
+			self._ticks++;
+			self._refreshInFlight = true;
+			BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(1ULL), DriveStatusWork.forRefresh(self._runtime, loadHeld, triggerHeld), runDriveStatusJob);
+			if (submitted.kind != BACKGROUND_JOB_SUBMITTED) { self._refreshInFlight = false; }
+		}
+		self._timer = GUI.postAfter(1.0, self);
+	}
+}
