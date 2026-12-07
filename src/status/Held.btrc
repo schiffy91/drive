@@ -51,12 +51,32 @@ class HeldEntry {
 
 	public string nowWhen() { return HeldEntry.moment(self.nowModified, "deleted"); }
 
+	public string currentLabel() { return HeldEntry.moment(self.nowModified, "Deleted"); }
+
 	public string wasHolds() {
 		if (self.entries > 0) { return f"{DriveCount.words(self.entries)} {self.entries == 1 ? "entry" : "entries"}"; }
 		return self.wasSize < 0LL ? "" : DriveSize.words(self.wasSize);
 	}
 
 	public string nowHolds() { return self.nowSize < 0LL ? "" : DriveSize.words(self.nowSize); }
+
+	// Single consolidated Size column text: "48.2 MB" for deletions, "12.8 -> 13.1 MB" when replaced.
+	public string sizeSummary() {
+		if (self.entries > 0) { return f"{DriveCount.words(self.entries)} {self.entries == 1 ? "entry" : "entries"}"; }
+		if (self.wasSize < 0LL && self.nowSize < 0LL) { return ""; }
+		if (self.wasSize < 0LL) { return DriveSize.words(self.nowSize); }
+		if (self.nowSize < 0LL) { return DriveSize.words(self.wasSize); }
+		string was = DriveSize.words(self.wasSize);
+		string now = DriveSize.words(self.nowSize);
+		int wasSpace = Strings.find(was, " ", 0);
+		int nowSpace = Strings.find(now, " ", 0);
+		if (wasSpace > 0 && nowSpace > 0) {
+			string wasUnit = was.substring(wasSpace + 1, was.length - wasSpace - 1);
+			string nowUnit = now.substring(nowSpace + 1, now.length - nowSpace - 1);
+			if (wasUnit == nowUnit) { return f"{was.substring(0, wasSpace)} \u2192 {now}"; }
+		}
+		return f"{was} \u2192 {now}";
+	}
 }
 
 // The held deletions as the engine last listed them, kept in a file beside its progress.
@@ -86,6 +106,12 @@ class HeldList {
 			if (!entry.isLocal()) { count++; }
 		}
 		return count;
+	}
+
+	class string countSummary(Vector<HeldEntry> entries) {
+		int total = entries.length;
+		string noun = total == 1 ? "deletion" : "deletions";
+		return f"{DriveCount.words(total)} {noun} held";
 	}
 
 	class string summary(Vector<HeldEntry> entries) {

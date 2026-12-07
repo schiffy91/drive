@@ -132,7 +132,7 @@ class AskDialog {
 		self._question.setWrapping(true);
 		self._root.attach(self._question);
 
-		self._detail = GUI.createLabel("This program has opened more cloud-only files than allowed without asking. Its reads are waiting for your choice. Permanent rules can be changed anytime in drive readers.");
+		self._detail = GUI.createLabel("This program has opened more cloud-only files than allowed without asking. Its reads are waiting for your choice. Saved rules apply automatically to future downloads by this app.");
 		self._detail.setFont(13.0, false);
 		self._detail.setSecondary(true);
 		self._detail.setWrapping(true);
@@ -141,8 +141,9 @@ class AskDialog {
 		self._divider = GUI.createPanel(StudioColors.divider(), 0.0);
 		self._root.attach(self._divider);
 
-		self._block = ActionButton("Block", "Block this program from downloading files permanently", ACTION_BUTTON_DESTRUCTIVE, 13.0, 78.0, 14.0);
-		self._always = ActionButton("Always Allow", "Always allow this program to download files without asking", ACTION_BUTTON_SECONDARY, 13.0, 108.0, 14.0);
+		string mod = Platform.isApple() ? "Cmd" : "Ctrl";
+		self._block = ActionButton("Block", f"Block this program from downloading files permanently ({mod}+Shift+D)", ACTION_BUTTON_DESTRUCTIVE, 13.0, 78.0, 14.0);
+		self._always = ActionButton("Always Allow", f"Always allow this program to download files without asking ({mod}+Shift+A)", ACTION_BUTTON_SECONDARY, 13.0, 108.0, 14.0);
 		self._once = ActionButton("Allow Once", "Allow this program to download files for this session (Enter)", ACTION_BUTTON_PRIMARY, 13.0, 100.0, 14.0);
 		self._root.attach(self._block.view());
 		self._root.attach(self._always.view());

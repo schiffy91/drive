@@ -103,6 +103,12 @@ class StudioColors {
 	class RGBA iconHover() { return RGBA(64, 64, 70, 255); }
 
 	class RGBA iconPressed() { return RGBA(54, 54, 60, 255); }
+
+	class RGBA segmentTrack() { return RGBA(33, 33, 37, 255); }  // #212125
+
+	class RGBA segmentActive() { return RGBA(68, 68, 74, 255); }  // #44444A
+
+	class RGBA segmentHover() { return RGBA(50, 50, 56, 255); }  // #323238
 }
 
 // A 1 px hairline-bordered rounded card surface.
@@ -346,6 +352,100 @@ class ActionButton {
 	}
 }
 
+class SegmentButtonHover implements IViewPointerHandler {
+	private SegmentButton _owner;
+
+	public SegmentButtonHover(SegmentButton owner) { self._owner = owner; }
+
+	public bool pointer(AppPointerEvent event) {
+		if (event.action == APP_POINTER_ENTERED) { self._owner.setHovered(true); }
+		else if (event.action == APP_POINTER_EXITED || event.action == APP_POINTER_CANCELLED) { self._owner.setHovered(false); }
+		return false;
+	}
+}
+
+// One tab inside a dark-studio segmented control (e.g. All / Here / Drive origin filter).
+class SegmentButton {
+	private IPanel _panel;
+	private ILabel _label;
+	private IButton _button;
+	private bool _selected = false;
+	private bool _enabled = true;
+	private bool _hovered = false;
+	private bool _hoverBound = false;
+
+	public SegmentButton(string title, string toolTip) {
+		self._panel = GUI.createPanel(StudioColors.segmentTrack(), 4.5);
+		self._panel.setDarkAppearance(true);
+		self._label = GUI.createLabel(title);
+		self._label.setFont(11.5, false);
+		self._label.setCentered(true);
+		self._label.setSecondary(true);
+		self._button = GUI.createButton(title);
+		self._button.setBordered(false);
+		self._button.setTransparent(true);
+		self._button.setToolTip(toolTip);
+		self._button.setCursor(VIEW_CURSOR_POINTER);
+		self._panel.attach(self._label);
+		self._panel.attach(self._button);
+	}
+
+	public void bindHover(CallbackScope scope) {
+		if (self._hoverBound) { return; }
+		self._hoverBound = true;
+		self._button.onPointer(SegmentButtonHover(self), scope);
+	}
+
+	public IView view() { return self._panel; }
+
+	public IButton button() { return self._button; }
+
+	public void setTitle(string title) {
+		self._button.setTitle(title);
+		self._label.setText(title);
+	}
+
+	public void setToolTip(string tip) { self._button.setToolTip(tip); }
+
+	public void setSelected(bool selected) {
+		if (self._selected == selected) { return; }
+		self._selected = selected;
+		self._label.setFont(11.5, selected);
+		self.applyVisual();
+	}
+
+	public void setEnabled(bool enabled) {
+		if (self._enabled == enabled) { return; }
+		self._enabled = enabled;
+		self._button.setEnabled(enabled);
+		self._button.setCursor(enabled ? VIEW_CURSOR_POINTER : VIEW_CURSOR_DEFAULT);
+		if (!enabled) { self._hovered = false; }
+		self.applyVisual();
+	}
+
+	public void setHovered(bool hovered) {
+		if (!self._enabled || self._hovered == hovered) { return; }
+		self._hovered = hovered;
+		self.applyVisual();
+	}
+
+	private void applyVisual() {
+		self._label.setSecondary(!self._selected || !self._enabled);
+		if (self._selected) { self._panel.setFill(StudioColors.segmentActive()); }
+		else if (self._hovered && self._enabled) { self._panel.setFill(StudioColors.segmentHover()); }
+		else { self._panel.setFill(StudioColors.segmentTrack()); }
+	}
+
+	public double fittingWidth() { return Math.maxDouble(50.0, Math.ceilDouble(self._label.fittingWidth()) + 16.0); }
+
+	public void arrange(double x, double y, double width, double height) {
+		self._panel.arrange(x, y, width, height);
+		double lh = Math.minDouble(height, Math.maxDouble(14.0, Math.ceilDouble(self._label.fittingHeight())));
+		self._label.arrange(2.0, Math.floorDouble((height - lh) / 2.0), Math.maxDouble(0.0, width - 4.0), lh);
+		self._button.arrange(0.0, 0.0, width, height);
+	}
+}
+
 // Text measurement and path-segment truncation helpers that prevent wrapping-label collapse.
 class PathFormat {
 	class double measureWrappedHeight(ILabel label, double width, double minHeight = 16.0) {
@@ -355,29 +455,83 @@ class PathFormat {
 		return Math.maxDouble(minHeight, measured);
 	}
 
-	// Path-segment middle truncation keeping parent folder and full filename intact where possible.
+	// Pixel-measured single-ellipsis elision preserving root/parent and full filename where possible.
+	// Guarantees at most ONE ellipsis character and zero native tail-clipping inside maxWidth.
+	class string fitPath(ILabel label, string path, double maxWidth) {
+		double safeW = Math.maxDouble(60.0, maxWidth - 2.0);
+		label.setText(path);
+		if (label.fittingWidth() <= safeW) { return path; }
+
+		bool trailingSlash = path.endsWith("/");
+		string clean = trailingSlash && path.length > 1 ? path.substring(0, path.length - 1) : path;
+		Vector<string> parts = Strings.split(clean, "/");
+		string suffix = trailingSlash ? "/" : "";
+		string leaf = parts.length > 0 ? parts.get(parts.length - 1) + suffix : path;
+
+		if (parts.length >= 4) {
+			string rootParentLeaf = f"{parts.get(0)}/\u2026/{parts.get(parts.length - 2)}/{leaf}";
+			label.setText(rootParentLeaf);
+			if (label.fittingWidth() <= safeW) { return rootParentLeaf; }
+		}
+		if (parts.length >= 3) {
+			string rootLeaf = f"{parts.get(0)}/\u2026/{leaf}";
+			label.setText(rootLeaf);
+			if (label.fittingWidth() <= safeW) { return rootLeaf; }
+		}
+		if (parts.length >= 3) {
+			string parentLeaf = f"\u2026/{parts.get(parts.length - 2)}/{leaf}";
+			label.setText(parentLeaf);
+			if (label.fittingWidth() <= safeW) { return parentLeaf; }
+		}
+		if (parts.length >= 2) {
+			string onlyLeaf = f"\u2026/{leaf}";
+			label.setText(onlyLeaf);
+			if (label.fittingWidth() <= safeW) { return onlyLeaf; }
+		}
+
+		// Leaf itself exceeds safeW: single middle ellipsis across leaf (never double or triple ellipsis).
+		int lo = 8;
+		int hi = leaf.length - 1;
+		if (hi < lo) { hi = lo; }
+		string best = PathFormat.middleChars(leaf, lo);
+		while (lo <= hi) {
+			int mid = (lo + hi) / 2;
+			string candidate = PathFormat.middleChars(leaf, mid);
+			label.setText(candidate);
+			if (label.fittingWidth() <= safeW) {
+				best = candidate;
+				lo = mid + 1;
+			} else {
+				hi = mid - 1;
+			}
+		}
+		label.setText(best);
+		return best;
+	}
+
+	// Character-budget single-ellipsis path truncation keeping root and leaf intact where possible.
 	class string middleTruncate(string path, int maxChars) {
 		if (maxChars < 12) { maxChars = 12; }
 		if (path.length <= maxChars) { return path; }
 		bool trailingSlash = path.endsWith("/");
 		string clean = trailingSlash && path.length > 1 ? path.substring(0, path.length - 1) : path;
 		Vector<string> parts = Strings.split(clean, "/");
-		if (parts.length <= 1) {
-			return PathFormat.middleChars(path, maxChars);
-		}
+		if (parts.length <= 1) { return PathFormat.middleChars(path, maxChars); }
 		string suffix = trailingSlash ? "/" : "";
 		string leaf = parts.get(parts.length - 1) + suffix;
-		if (parts.length >= 2) {
-			string parentLeaf = parts.get(parts.length - 2) + "/" + leaf;
-			string first = parts.get(0);
-			string withRoot = f"{first}/\u2026/{parentLeaf}";
+		if (parts.length >= 4) {
+			string withRootParent = f"{parts.get(0)}/\u2026/{parts.get(parts.length - 2)}/{leaf}";
+			if (withRootParent.length <= maxChars) { return withRootParent; }
+		}
+		if (parts.length >= 3) {
+			string withRoot = f"{parts.get(0)}/\u2026/{leaf}";
 			if (withRoot.length <= maxChars) { return withRoot; }
-			string withParent = f"\u2026/{parentLeaf}";
+			string withParent = f"\u2026/{parts.get(parts.length - 2)}/{leaf}";
 			if (withParent.length <= maxChars) { return withParent; }
 		}
 		string onlyLeaf = f"\u2026/{leaf}";
 		if (onlyLeaf.length <= maxChars) { return onlyLeaf; }
-		return "\u2026/" + PathFormat.middleChars(leaf, maxChars - 2);
+		return PathFormat.middleChars(leaf, maxChars);
 	}
 
 	class string middleChars(string text, int maxChars) {
