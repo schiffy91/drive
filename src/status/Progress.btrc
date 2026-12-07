@@ -169,6 +169,23 @@ class DriveProgress {
 	// runs it answers no questions; an engine that is gone leaves a file whose writer is no longer there.
 	class DriveProgress read(string runtime) { return DriveProgress.parse(FileSystem.readText(runtime + "/progress")); }
 
+	// Stable status-first ordering for kept folders: offline/attention volumes first, then syncing/measuring, then up to date.
+	public Vector<DrivePin> orderedPins() {
+		Vector<DrivePin> offline = [];
+		Vector<DrivePin> syncing = [];
+		Vector<DrivePin> ready = [];
+		for pin in self.pins {
+			if (!pin.here) { offline.push(pin); }
+			else if (pin.free < 0LL || pin.onDisk < pin.inDrive) { syncing.push(pin); }
+			else { ready.push(pin); }
+		}
+		Vector<DrivePin> ordered = [];
+		for pin in offline { ordered.push(pin); }
+		for pin in syncing { ordered.push(pin); }
+		for pin in ready { ordered.push(pin); }
+		return ordered;
+	}
+
 	public string state() {
 		if (!self.running) { return "stopped"; }
 		if (self.starting) { return "syncing"; }

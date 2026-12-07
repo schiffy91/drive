@@ -41,7 +41,18 @@ class HeldEntry {
 		return f"{local.dateString()} {DateTime.padInt(local.hour, 2)}:{DateTime.padInt(local.minute, 2)}";
 	}
 
+	class string shortMoment(long long milliseconds, bool includeTime) {
+		if (milliseconds < 0LL) { return ""; }
+		DateTime local = DateTime.fromUnix(milliseconds / 1000LL + HeldEntry.localUtcOffsetSeconds());
+		string date = local.dateString();
+		string mmdd = date.length >= 10 ? date.substring(5, 5) : date;
+		if (!includeTime) { return mmdd; }
+		return f"{mmdd} {DateTime.padInt(local.hour, 2)}:{DateTime.padInt(local.minute, 2)}";
+	}
+
 	public bool isLocal() { return self.source == "here"; }
+
+	public bool isReplaced() { return self.nowModified >= 0LL || self.nowSize >= 0LL; }
 
 	public string originBadge() { return self.isLocal() ? "Here" : "Drive"; }
 
@@ -51,7 +62,19 @@ class HeldEntry {
 
 	public string nowWhen() { return HeldEntry.moment(self.nowModified, "deleted"); }
 
-	public string currentLabel() { return HeldEntry.moment(self.nowModified, "Deleted"); }
+	public string currentLabel(bool compact = false) {
+		if (!self.isReplaced()) { return "Deleted"; }
+		if (self.nowModified < 0LL) { return "Replaced"; }
+		return f"Replaced \u00b7 {HeldEntry.shortMoment(self.nowModified, !compact)}";
+	}
+
+	public string rowToolTip() {
+		if (self.isReplaced()) {
+			string when = self.nowModified >= 0LL ? f" ({self.nowWhen()})" : "";
+			return f"{self.path}\nDeleted and replaced by a newer version while held{when}\n{self.originTip()}";
+		}
+		return f"{self.path}\n{self.originTip()}";
+	}
 
 	public string wasHolds() {
 		if (self.entries > 0) { return f"{DriveCount.words(self.entries)} {self.entries == 1 ? "entry" : "entries"}"; }
@@ -112,6 +135,18 @@ class HeldList {
 		int total = entries.length;
 		string noun = total == 1 ? "deletion" : "deletions";
 		return f"{DriveCount.words(total)} {noun} held";
+	}
+
+	class string allowButtonTitle(int total) {
+		if (total <= 0) { return "Allow Deletions\u2026"; }
+		if (total == 1) { return "Allow 1 Deletion\u2026"; }
+		return f"Allow All {DriveCount.words(total)} Deletions\u2026";
+	}
+
+	class string allowConfirmAction(int total) {
+		if (total <= 0) { return "Allow Deletions"; }
+		if (total == 1) { return "Allow 1 Deletion"; }
+		return f"Allow All {DriveCount.words(total)} Deletions";
 	}
 
 	class string summary(Vector<HeldEntry> entries) {
