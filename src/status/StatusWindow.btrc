@@ -16,6 +16,9 @@ import Library.UI.Native.IView;
 import Library.UI.Native.IWindow;
 import Library.UI.Native.KeyChords;
 import Library.UI.Native.Menu;
+import Library.UI.Native.Popover;
+import Library.UI.Native.SearchField;
+import Library.UI.Native.SymbolRasterizer;
 
 import ../ui/Theme.btrc;
 import ./Held.btrc;
@@ -84,7 +87,12 @@ enum StatusActionKind {
 	STATUS_ACTION_FILTER_ALL = 10,
 	STATUS_ACTION_FILTER_HERE = 11,
 	STATUS_ACTION_FILTER_DRIVE = 12,
-	STATUS_ACTION_TOGGLE_KEPT = 13
+	STATUS_ACTION_TOGGLE_KEPT = 13,
+	STATUS_ACTION_TOGGLE_SETTINGS = 14,
+	STATUS_ACTION_DISMISS_SETTINGS = 15,
+	STATUS_ACTION_RESTORE_SELECTED = 16,
+	STATUS_ACTION_APPROVE_SELECTED = 17,
+	STATUS_ACTION_DISMISS_CONFLICT = 18
 };
 
 enum HeldOriginFilter {
@@ -121,7 +129,46 @@ class StatusMenuDispatch implements IMenuHandler {
 		else if (id == 2) { self._owner.performAction(STATUS_ACTION_CLOSE); }
 		else if (id == 3) { self._owner.performAction(STATUS_ACTION_TOGGLE_PAUSE); }
 		else if (id == 4) { self._owner.performAction(STATUS_ACTION_REFRESH); }
+		else if (id == 5) { self._owner.performAction(STATUS_ACTION_TOGGLE_SETTINGS); }
 	}
+}
+
+class HeldSearchHandler implements ISearchFieldHandler {
+	private StatusWindow _owner;
+
+	public HeldSearchHandler(StatusWindow owner) { self._owner = owner; }
+
+	public void searchChanged(string query) { self._owner.setHeldSearchQuery(query); }
+
+	public void searchSubmitted(string query) { self._owner.setHeldSearchQuery(query); }
+}
+
+class SettingsPopoverDismissHandler implements IPopoverHandler {
+	private StatusWindow _owner;
+
+	public SettingsPopoverDismissHandler(StatusWindow owner) { self._owner = owner; }
+
+	public void popoverDismissed() { self._owner.onSettingsDismissed(); }
+}
+
+class ConflictPopoverDismissHandler implements IPopoverHandler {
+	private StatusWindow _owner;
+
+	public ConflictPopoverDismissHandler(StatusWindow owner) { self._owner = owner; }
+
+	public void popoverDismissed() { self._owner.onConflictDismissed(); }
+}
+
+class HeldRowSelectAction implements IButtonAction {
+	private StatusWindow _owner;
+	private HeldRowView _row;
+
+	public HeldRowSelectAction(StatusWindow owner, HeldRowView row) {
+		self._owner = owner;
+		self._row = row;
+	}
+
+	public void invoke() { self._owner.inspectHeldPath(self._row.fullPath()); }
 }
 
 class StatusWindowResize implements IWindowStateHandler {
@@ -140,6 +187,8 @@ class StatusKeys implements IWindowKeyHandler {
 	private KeyChord _closeChord;
 	private KeyChord _pauseChord;
 	private KeyChord _refreshChord;
+	private KeyChord _settingsChord;
+	private KeyChord _searchChord;
 
 	public StatusKeys(StatusWindow owner) {
 		self._owner = owner;
@@ -147,6 +196,8 @@ class StatusKeys implements IWindowKeyHandler {
 		self._closeChord = KeyChord.parse("Primary+W");
 		self._pauseChord = KeyChord.parse("Primary+P");
 		self._refreshChord = KeyChord.parse("Primary+R");
+		self._settingsChord = KeyChord.parse("Primary+,");
+		self._searchChord = KeyChord.parse("Primary+F");
 	}
 
 	public bool key(AppKeyboardEvent event) {
@@ -154,6 +205,7 @@ class StatusKeys implements IWindowKeyHandler {
 		if (event.action == APP_KEY_PRESSED) {
 			var mods = event.modifiers;
 			if (event.key == APP_KEY_ESCAPE && !mods.control && !mods.alt && !mods.command) {
+				if (self._owner.handleEscapeKey(event)) { return true; }
 				self._owner.performAction(STATUS_ACTION_CLOSE);
 				return true;
 			}
@@ -173,7 +225,15 @@ class StatusKeys implements IWindowKeyHandler {
 				self._owner.performAction(STATUS_ACTION_REFRESH);
 				return true;
 			}
+			if (self._settingsChord.matches(event)) {
+				self._owner.performAction(STATUS_ACTION_TOGGLE_SETTINGS);
+				return true;
+			}
+			if (self._searchChord.matches(event)) {
+				return self._owner.focusHeldSearch();
+			}
 		}
+		if (event.textEditing) { return false; }
 		if (event.key == APP_KEY_DOWN) { return self._owner.scrollHeldBy(28.0); }
 		if (event.key == APP_KEY_UP) { return self._owner.scrollHeldBy(-28.0); }
 		if (event.key == APP_KEY_PAGE_DOWN) { return self._owner.scrollHeldPage(1.0); }
@@ -239,10 +299,18 @@ class HeldRowView {
 	private string _compactCurrent = "Deleted";
 	private string _displayedCurrent = "Deleted";
 	private string _rowToolTip = "";
-	private int _rowIndex = 0;
+	private int _rowIndex = -1;
 	private bool _hovered = false;
+	private bool _selected = false;
 	private bool _hoverBound = false;
+	private bool _boundLocal = false;
+	private bool _hasBoundOrigin = false;
+	private string _boundWasText = "";
+	private string _boundSizeText = "";
 	private double _lastPathW = -1.0;
+	private double _fullPathNaturalW = -1.0;
+	private double _currTextW = -1.0;
+	private double _sizeTextW = -1.0;
 	private double _sizeRightX = 0.0;
 	private double _currentSizeClearancePx = 0.0;
 	private bool _currentClipped = false;
@@ -282,6 +350,12 @@ class HeldRowView {
 
 	public IView view() { return self._panel; }
 
+	public int rowIndex() { return self._rowIndex; }
+
+	public void clearBound() { self._rowIndex = -1; self._fullPath = ""; }
+
+	public string fullPath() { return self._fullPath; }
+
 	public string displayedPath() { return self._displayedPath; }
 
 	public string displayedCurrent() { return self._displayedCurrent; }
@@ -294,10 +368,11 @@ class HeldRowView {
 
 	public bool currentClipped() { return self._currentClipped; }
 
-	public void bindHover(CallbackScope scope) {
+	public void bindEvents(StatusWindow owner, CallbackScope scope) {
 		if (self._hoverBound) { return; }
 		self._hoverBound = true;
 		self._pathTip.onPointer(HeldRowHover(self), scope);
+		self._pathTip.onAction(HeldRowSelectAction(owner, self), scope);
 	}
 
 	public void setHovered(bool hovered) {
@@ -306,8 +381,15 @@ class HeldRowView {
 		self.applyBackground();
 	}
 
+	public void setSelected(bool selected) {
+		if (self._selected == selected) { return; }
+		self._selected = selected;
+		self.applyBackground();
+	}
+
 	private void applyBackground() {
-		if (self._hovered) { self._panel.setFill(StudioColors.rowHover()); }
+		if (self._selected) { self._panel.setFill(StudioColors.rowSelected()); }
+		else if (self._hovered) { self._panel.setFill(StudioColors.rowHover()); }
 		else { self._panel.setFill(self._rowIndex % 2 == 1 ? StudioColors.zebraRow() : StudioColors.card()); }
 	}
 
@@ -319,22 +401,51 @@ class HeldRowView {
 		self._panel.setVisible(visible);
 	}
 
-	public void bind(HeldEntry entry, int rowIndex, double pathWidth) {
+	public void bind(HeldEntry entry, int rowIndex, double pathWidth, bool selected = false) {
+		bool pathChanged = entry.path != self._fullPath;
 		self._rowIndex = rowIndex;
+		self._selected = selected;
 		self._fullPath = entry.path;
 		self._isReplaced = entry.isReplaced();
 		self._fullCurrent = entry.currentLabel(false);
 		self._compactCurrent = entry.currentLabel(true);
-		self._rowToolTip = entry.rowToolTip();
-		self._lastPathW = -1.0;
-		self._pathTip.setToolTip(self._rowToolTip);
-		if (entry.isLocal()) { self._origin.setBadge("Here", StudioColors.bluePillBorder(), StudioColors.bluePillBg()); }
-		else { self._origin.setBadge("Drive", StudioColors.amberPillBorder(), StudioColors.amberPillBg()); }
-		self._wasWhen.setText(entry.wasWhen());
+		string tip = entry.rowToolTip();
+		if (tip != self._rowToolTip) {
+			self._rowToolTip = tip;
+			self._pathTip.setToolTip(tip);
+		}
+		bool isLocal = entry.isLocal();
+		if (!self._hasBoundOrigin || isLocal != self._boundLocal) {
+			self._hasBoundOrigin = true;
+			self._boundLocal = isLocal;
+			if (isLocal) { self._origin.setBadge("Here", StudioColors.bluePillBorder(), StudioColors.bluePillBg()); }
+			else { self._origin.setBadge("Drive", StudioColors.amberPillBorder(), StudioColors.amberPillBg()); }
+		}
+		string wasText = entry.wasWhen();
+		if (wasText != self._boundWasText) {
+			self._boundWasText = wasText;
+			self._wasWhen.setText(wasText);
+		}
 		self._nowWhen.setSecondary(!self._isReplaced);
-		self._displayedCurrent = self._fullCurrent;
-		self._nowWhen.setText(self._displayedCurrent);
-		self._size.setText(entry.sizeSummary());
+		if (self._fullCurrent != self._displayedCurrent) {
+			self._displayedCurrent = self._fullCurrent;
+			self._nowWhen.setText(self._displayedCurrent);
+			self._currTextW = Math.ceilDouble(self._nowWhen.fittingWidth());
+		} else if (self._currTextW < 0.0) {
+			self._currTextW = Math.ceilDouble(self._nowWhen.fittingWidth());
+		}
+		string sizeText = entry.sizeSummary();
+		if (sizeText != self._boundSizeText) {
+			self._boundSizeText = sizeText;
+			self._size.setText(sizeText);
+			self._sizeTextW = Math.ceilDouble(self._size.fittingWidth());
+		} else if (self._sizeTextW < 0.0) {
+			self._sizeTextW = Math.ceilDouble(self._size.fittingWidth());
+		}
+		if (pathChanged) {
+			self._lastPathW = -1.0;
+			self._fullPathNaturalW = -1.0;
+		}
 		self.applyBackground();
 		self.updateTruncatedPath(pathWidth);
 	}
@@ -347,11 +458,36 @@ class HeldRowView {
 			self._narrowFont = wantNarrow;
 			self._path.setFont(wantNarrow ? 11.5 : 12.0, false);
 			self._lastPathW = -1.0;
+			self._fullPathNaturalW = -1.0;
 		}
-		if (Math.absDouble(pathWidth - self._lastPathW) < 2.0) { return; }
-		self._lastPathW = pathWidth;
 		double availW = Math.maxDouble(60.0, pathWidth - 8.0);
-		self._displayedPath = PathFormat.fitPath(self._path, self._fullPath, availW);
+		if (self._fullPathNaturalW < 0.0) {
+			self._path.setText(self._fullPath);
+			self._fullPathNaturalW = self._path.fittingWidth();
+			self._displayedPath = self._fullPath;
+		}
+		if (self._fullPathNaturalW <= availW - 2.0) {
+			if (self._displayedPath != self._fullPath) {
+				self._displayedPath = self._fullPath;
+				self._path.setText(self._fullPath);
+			}
+			self._lastPathW = pathWidth;
+			return;
+		}
+		if (self._lastPathW >= 0.0 && Math.absDouble(pathWidth - self._lastPathW) < 10.0) { return; }
+		self._lastPathW = pathWidth;
+		double avgCharW = self._fullPath.length > 0 ? (self._fullPathNaturalW / (double)self._fullPath.length) : 7.0;
+		if (avgCharW < 4.5) { avgCharW = 4.5; }
+		int estChars = (int)Math.floorDouble((availW - 8.0) / avgCharW);
+		string fast = PathFormat.middleTruncate(self._fullPath, estChars);
+		if (fast != self._displayedPath) {
+			self._path.setText(fast);
+			if (self._path.fittingWidth() <= availW - 2.0) {
+				self._displayedPath = fast;
+				return;
+			}
+			self._displayedPath = PathFormat.fitPath(self._path, self._fullPath, availW);
+		}
 	}
 
 	public void arrange(double y, double rowPanelW, double pathW, double originW, double prevW, double currW, double sizeW) {
@@ -363,6 +499,7 @@ class HeldRowView {
 		if (wantedCurrent != self._displayedCurrent) {
 			self._displayedCurrent = wantedCurrent;
 			self._nowWhen.setText(wantedCurrent);
+			self._currTextW = Math.ceilDouble(self._nowWhen.fittingWidth());
 		}
 
 		double x = 12.0;
@@ -383,12 +520,13 @@ class HeldRowView {
 		double currX = x + 2.0;
 		double currBoxW = Math.maxDouble(20.0, currW - 4.0);
 		self._nowWhen.arrange(currX, labelY, currBoxW, labelH);
-		double currTextW = Math.ceilDouble(self._nowWhen.fittingWidth());
+		double currTextW = self._currTextW >= 0.0 ? self._currTextW : Math.ceilDouble(self._nowWhen.fittingWidth());
 		double currTextRight = currX + currTextW;
 		self._currentClipped = currTextW > currBoxW;
 		x += currW;
 
-		double szW = Math.minDouble(sizeW - 4.0, Math.ceilDouble(self._size.fittingWidth()));
+		double rawSizeW = self._sizeTextW >= 0.0 ? self._sizeTextW : Math.ceilDouble(self._size.fittingWidth());
+		double szW = Math.minDouble(sizeW - 4.0, rawSizeW);
 		double szRight = x + sizeW;
 		double szLeft = szRight - szW;
 		self._sizeRightX = szRight;
@@ -478,6 +616,7 @@ class KeptRowView {
 		self._title.setFont(13.0, true);
 
 		self._measuring = GUI.createProgressIndicator();
+		self._measuring.setColor(StudioColors.blue());
 		self._measuring.setVisible(false);
 
 		self._subtitle = GUI.createLabel("");
@@ -487,7 +626,7 @@ class KeptRowView {
 		self._offlinePill = StatusPill("Volume offline", StudioColors.amberPillBorder(), StudioColors.amberPillBg(), 11.0, 10.0);
 		self._offlinePill.setVisible(false);
 
-		self._reveal = ActionButton("folder", DrivePlatform.revealFolderTip(), ACTION_BUTTON_ICON);
+		self._reveal = ActionButton.forSymbol(SYMBOL_FOLDER, DrivePlatform.revealFolderTip(), "Open folder");
 
 		self._panel.attach(self._divider);
 		self._panel.attach(self._dot);
@@ -541,6 +680,7 @@ class KeptRowView {
 		self._title.setSecondary(muted);
 
 		self._isMeasuring = pin.here && pin.free < 0LL;
+		self._measuring.setColor(mode == KEPT_MODE_LIVE ? StudioColors.blue() : StudioColors.muted());
 		self._measuring.setVisible(self._isMeasuring);
 		self._measuring.setRunning(self._isMeasuring && mode == KEPT_MODE_LIVE);
 
@@ -636,6 +776,9 @@ class StatusWindow implements IApplicationWork {
 	private IProgressIndicator _syncSpinner;
 	private ILabel _headline;
 	private StatusPill _statusPill;
+	private ActionButton _settingsButton;
+	private double _settingsAnchorX = 0.0;
+	private double _settingsAnchorY = 0.0;
 	private ILabel _detail;
 
 	// Dynamic syncing/paused progress card
@@ -657,9 +800,11 @@ class StatusWindow implements IApplicationWork {
 	private bool _showRecovery = false;
 	private bool _recoveryIsSignIn = false;
 
-	// Dynamic held deletions panel (framed card + origin filter + fixed 5-col header + pooled 28 px rows + pagination + safe actions)
+	// Dynamic held deletions panel (framed card + SearchField + origin filter + fixed 5-col header + pooled 28 px rows + pagination + safe actions)
 	private ILabel _heldHeading;
 	private ILabel _heldSummary;
+	private SearchField _heldSearch;
+	private string _heldSearchQuery = "";
 	private BorderedCard _heldFilterCard;
 	private SegmentButton _filterAll;
 	private SegmentButton _filterHere;
@@ -691,13 +836,36 @@ class StatusWindow implements IApplicationWork {
 	private Vector<HeldEntry> _heldEntries = [];
 	private Vector<HeldEntry> _filteredHeldEntries = [];
 	private HeldOriginFilter _heldFilter = HELD_FILTER_ALL;
+	private string _selectedHeldPath = "";
 	private int _heldPage = 0;
 	private int _heldLocalCount = 0;
 	private int _heldRemoteCount = 0;
 	private int _heldVisibleRows = 0;
 	private int _heldViewportRows = 0;
+	private int _heldFirstVisibleRow = 0;
+	private int _heldBoundRowCount = 0;
+	private double _heldCardY = 0.0;
 	private double _heldViewportH = 224.0;
 	private double _heldContentH = 0.0;
+	private double _lastHeldRowPanelW = 600.0;
+	private double _lastHeldPathW = 300.0;
+	private double _lastHeldOriginW = 60.0;
+	private double _lastHeldPrevW = 110.0;
+	private double _lastHeldCurrW = 142.0;
+	private double _lastHeldSizeW = 100.0;
+	private double _cachedHeldHeadingW = -1.0;
+	private double _cachedColSizeW = -1.0;
+	private double _cachedKeptHeadingW = -1.0;
+	private double _cachedKeptToggleHintW = -1.0;
+	private string _cachedDetailText = "";
+	private double _cachedDetailW = -1.0;
+	private double _cachedDetailH = 18.0;
+	private string _cachedFootText = "";
+	private double _cachedFootW = -1.0;
+	private double _cachedFootH = 16.0;
+	private string _cachedHeldNoteText = "";
+	private double _cachedHeldNoteW = -1.0;
+	private double _cachedHeldNoteH = 16.0;
 	private double _heldScrollThumbX = 0.0;
 	private double _heldSizeRightX = 0.0;
 	private double _heldActionBarY = 0.0;
@@ -705,6 +873,31 @@ class StatusWindow implements IApplicationWork {
 	private bool _showHeld = false;
 	private bool _heldClearedNotice = false;
 	private string _listedHeldText = "\n";
+
+	// Anchored Drive Settings Popover (stdlib Popover)
+	private Popover _settingsPopover;
+	private IContainer _settingsContent;
+	private ILabel _settingsTitle;
+	private ILabel _settingsMountInfo;
+	private ILabel _settingsCacheInfo;
+	private ILabel _settingsStateInfo;
+	private ActionButton _settingsPauseBtn;
+	private ActionButton _settingsRefreshBtn;
+	private ActionButton _settingsDoneBtn;
+
+	// Anchored Conflict / Held Item Detail Popover (stdlib Popover)
+	private Popover _conflictPopover;
+	private IContainer _conflictContent;
+	private ILabel _conflictTitle;
+	private StatusPill _conflictOriginPill;
+	private StatusPill _conflictStatePill;
+	private ILabel _conflictPathLabel;
+	private ILabel _conflictPrevLabel;
+	private ILabel _conflictCurrLabel;
+	private ILabel _conflictNoteLabel;
+	private ActionButton _conflictRestoreBtn;
+	private ActionButton _conflictApproveBtn;
+	private ActionButton _conflictDismissBtn;
 
 	// Kept folders section
 	private ILabel _keptHeading;
@@ -775,17 +968,21 @@ class StatusWindow implements IApplicationWork {
 
 		self._window = GUI.createWindow("Google Drive", initW, initH);
 		self._window.setMinimumContentSize(startHeld ? 680.0 : 480.0, startHeld ? 460.0 : 320.0);
+		self._window.setDarkAppearance(true);
 
 		self._root = GUI.createPanel(StudioColors.base(), 0.0);
 		self._root.setDarkAppearance(true);
 
 		// Header
+		string mod = DrivePlatform.primaryKeyLabel();
 		self._statusDot = GUI.createPanel(StudioColors.green(), 5.0);
 		self._syncSpinner = GUI.createProgressIndicator();
+		self._syncSpinner.setColor(StudioColors.blue());
 		self._syncSpinner.setVisible(false);
 		self._headline = GUI.createLabel("Up to date");
 		self._headline.setFont(18.0, true);
 		self._statusPill = StatusPill("Synced", StudioColors.greenPillBorder(), StudioColors.greenPillBg(), 11.0, 10.0);
+		self._settingsButton = ActionButton.forSymbol(SYMBOL_GEAR, f"Google Drive Settings ({mod}+,)", "Settings");
 		self._detail = GUI.createLabel("");
 		self._detail.setFont(13.0, false);
 		self._detail.setSecondary(true);
@@ -794,6 +991,7 @@ class StatusWindow implements IApplicationWork {
 		self._root.attach(self._syncSpinner);
 		self._root.attach(self._headline);
 		self._root.attach(self._statusPill.view());
+		self._root.attach(self._settingsButton.view());
 		self._root.attach(self._detail);
 
 		// Progress card
@@ -835,6 +1033,9 @@ class StatusWindow implements IApplicationWork {
 		self._heldSummary = GUI.createLabel("");
 		self._heldSummary.setFont(12.0, false);
 		self._heldSummary.setSecondary(true);
+
+		self._heldSearch = SearchField("Filter held paths\u2026", actions, 0.0);
+		self._heldSearch.setAppearance(StudioColors.segmentTrack(), StudioColors.cardBorder(), StudioColors.primaryText(), StudioColors.muted(), 6.0);
 
 		self._heldFilterCard = BorderedCard(StudioColors.cardBorder(), StudioColors.segmentTrack(), 6.0);
 		self._filterAll = SegmentButton("All (0)", "Show all held deletions");
@@ -910,10 +1111,12 @@ class StatusWindow implements IApplicationWork {
 
 		self._heldHeading.setVisible(false);
 		self._heldSummary.setVisible(false);
+		self._heldSearch.root().setVisible(false);
 		self._heldFilterCard.setVisible(false);
 		self._heldCard.setVisible(false);
 		self._root.attach(self._heldHeading);
 		self._root.attach(self._heldSummary);
+		self._root.attach(self._heldSearch.root());
 		self._root.attach(self._heldFilterCard.outer());
 		self._root.attach(self._heldCard.outer());
 
@@ -973,7 +1176,6 @@ class StatusWindow implements IApplicationWork {
 		self._footnote.setSecondary(true);
 		self._footnote.setWrapping(true);
 		self._footerDivider = GUI.createPanel(StudioColors.divider(), 0.0);
-		string mod = DrivePlatform.primaryKeyLabel();
 		self._openButton = ActionButton("Open Folder", f"Open the Google Drive folder ({mod}+O)", ACTION_BUTTON_SECONDARY, 13.0, 102.0, 14.0);
 		self._pauseButton = ActionButton("Pause", f"Pause downloading kept folders ({mod}+P)", ACTION_BUTTON_SECONDARY, 13.0, 84.0, 14.0);
 		self._closeButton = ActionButton("Close", f"Close status window (Esc or {mod}+W)", ACTION_BUTTON_SECONDARY, 13.0, 76.0, 14.0);
@@ -983,8 +1185,85 @@ class StatusWindow implements IApplicationWork {
 		self._root.attach(self._pauseButton.view());
 		self._root.attach(self._closeButton.view());
 
+		// Anchored Settings Popover (attached last so it renders above all cards)
+		self._settingsPopover = Popover(actions, 324.0, 212.0);
+		self._settingsPopover.setStyle(StudioColors.card(), StudioColors.cardBorder(), 10.0);
+		self._settingsPopover.card().setDarkAppearance(true);
+		self._settingsContent = GUI.createContainer();
+		self._settingsTitle = GUI.createLabel("Drive Settings");
+		self._settingsTitle.setFont(14.0, true);
+		self._settingsMountInfo = GUI.createLabel(f"Mount: {mount}");
+		self._settingsMountInfo.setFont(12.0, false);
+		self._settingsMountInfo.setSecondary(true);
+		self._settingsCacheInfo = GUI.createLabel("Cloud cache: Unlimited");
+		self._settingsCacheInfo.setFont(12.0, false);
+		self._settingsCacheInfo.setSecondary(true);
+		self._settingsStateInfo = GUI.createLabel("Status: Up to date");
+		self._settingsStateInfo.setFont(12.0, false);
+		self._settingsStateInfo.setSecondary(true);
+		self._settingsPauseBtn = ActionButton("Pause Downloads", "Pause or resume kept-folder downloads", ACTION_BUTTON_SECONDARY, 12.0, 132.0, 12.0);
+		self._settingsRefreshBtn = ActionButton("Refresh Now", "Check Drive sync status immediately", ACTION_BUTTON_SECONDARY, 12.0, 96.0, 12.0);
+		self._settingsDoneBtn = ActionButton("Done", "Close settings (Esc)", ACTION_BUTTON_PRIMARY, 12.0, 68.0, 12.0);
+		self._settingsContent.attach(self._settingsTitle);
+		self._settingsContent.attach(self._settingsMountInfo);
+		self._settingsContent.attach(self._settingsCacheInfo);
+		self._settingsContent.attach(self._settingsStateInfo);
+		self._settingsContent.attach(self._settingsPauseBtn.view());
+		self._settingsContent.attach(self._settingsRefreshBtn.view());
+		self._settingsContent.attach(self._settingsDoneBtn.view());
+		self._settingsPopover.setContent(self._settingsContent, 14.0);
+		self.layoutSettingsPopover();
+
+		// Anchored Conflict / Held Item Detail Popover
+		self._conflictPopover = Popover(actions, 396.0, 232.0);
+		self._conflictPopover.setStyle(StudioColors.card(), StudioColors.cardBorder(), 10.0);
+		self._conflictPopover.card().setDarkAppearance(true);
+		self._conflictContent = GUI.createContainer();
+		self._conflictTitle = GUI.createLabel("Conflict Detail");
+		self._conflictTitle.setFont(14.0, true);
+		self._conflictOriginPill = StatusPill("Here", StudioColors.bluePillBorder(), StudioColors.bluePillBg(), 10.5, 9.0);
+		self._conflictStatePill = StatusPill("Replaced", StudioColors.amberPillBorder(), StudioColors.amberPillBg(), 10.5, 9.0);
+		self._conflictPathLabel = GUI.createLabel("");
+		self._conflictPathLabel.setFont(12.5, true);
+		self._conflictPathLabel.setWrapping(true);
+		self._conflictPrevLabel = GUI.createLabel("");
+		self._conflictPrevLabel.setFont(12.0, false);
+		self._conflictPrevLabel.setSecondary(true);
+		self._conflictCurrLabel = GUI.createLabel("");
+		self._conflictCurrLabel.setFont(12.0, false);
+		self._conflictCurrLabel.setSecondary(true);
+		self._conflictNoteLabel = GUI.createLabel("");
+		self._conflictNoteLabel.setFont(11.5, false);
+		self._conflictNoteLabel.setSecondary(true);
+		self._conflictNoteLabel.setWrapping(true);
+		self._conflictRestoreBtn = ActionButton("Restore Item", "Restore this item from the surviving side", ACTION_BUTTON_PRIMARY, 12.0, 102.0, 12.0);
+		self._conflictApproveBtn = ActionButton("Allow Deletion", "Approve deleting this held item", ACTION_BUTTON_DESTRUCTIVE, 12.0, 110.0, 12.0);
+		self._conflictDismissBtn = ActionButton("Close", "Close item detail (Esc)", ACTION_BUTTON_SECONDARY, 12.0, 64.0, 10.0);
+		self._conflictContent.attach(self._conflictTitle);
+		self._conflictContent.attach(self._conflictOriginPill.view());
+		self._conflictContent.attach(self._conflictStatePill.view());
+		self._conflictContent.attach(self._conflictPathLabel);
+		self._conflictContent.attach(self._conflictPrevLabel);
+		self._conflictContent.attach(self._conflictCurrLabel);
+		self._conflictContent.attach(self._conflictNoteLabel);
+		self._conflictContent.attach(self._conflictRestoreBtn.view());
+		self._conflictContent.attach(self._conflictApproveBtn.view());
+		self._conflictContent.attach(self._conflictDismissBtn.view());
+		self._conflictPopover.setContent(self._conflictContent, 14.0);
+		self.layoutConflictPopover();
+
+		self._root.attach(self._settingsPopover.overlay());
+		self._root.attach(self._conflictPopover.overlay());
+
 		// Attach root to window BEFORE subscribing pointer/scroll events!
 		self._window.attachRoot(self._root);
+		self._settingsButton.bindHover(actions);
+		self._settingsPauseBtn.bindHover(actions);
+		self._settingsRefreshBtn.bindHover(actions);
+		self._settingsDoneBtn.bindHover(actions);
+		self._conflictRestoreBtn.bindHover(actions);
+		self._conflictApproveBtn.bindHover(actions);
+		self._conflictDismissBtn.bindHover(actions);
 		self._recoveryButton.bindHover(actions);
 		self._filterAll.bindHover(actions);
 		self._filterHere.bindHover(actions);
@@ -998,6 +1277,17 @@ class StatusWindow implements IApplicationWork {
 		self._openButton.bindHover(actions);
 		self._pauseButton.bindHover(actions);
 		self._closeButton.bindHover(actions);
+
+		self._settingsButton.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_TOGGLE_SETTINGS), actions);
+		self._settingsPauseBtn.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_TOGGLE_PAUSE), actions);
+		self._settingsRefreshBtn.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_REFRESH), actions);
+		self._settingsDoneBtn.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_DISMISS_SETTINGS), actions);
+		self._conflictRestoreBtn.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_RESTORE_SELECTED), actions);
+		self._conflictApproveBtn.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_APPROVE_SELECTED), actions);
+		self._conflictDismissBtn.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_DISMISS_CONFLICT), actions);
+		self._settingsPopover.onDismissed(SettingsPopoverDismissHandler(self), actions);
+		self._conflictPopover.onDismissed(ConflictPopoverDismissHandler(self), actions);
+		self._heldSearch.onSearch(HeldSearchHandler(self), actions);
 
 		self._recoveryButton.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_SIGN_IN), actions);
 		self._filterAll.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_FILTER_ALL), actions);
@@ -1015,6 +1305,16 @@ class StatusWindow implements IApplicationWork {
 
 		self._heldScroll.onOffsetChanged(HeldScrollObserver(self), actions);
 		self._keptScroll.onOffsetChanged(KeptScrollObserver(self), actions);
+
+		// Pre-warm a 16-row virtualized viewport pool once at startup so opening Held Deletions
+		// with 14, 50, or 500 entries creates zero native views on live transitions.
+		for (int warm = 0; warm < 16; warm++) {
+			var row = HeldRowView();
+			row.setVisible(false);
+			self._heldListContainer.attach(row.view());
+			row.bindEvents(self, actions);
+			self._heldRowPool.push(row);
+		}
 
 		self._keys = StatusKeys(self);
 		self._window.onKey(self._keys, actions);
@@ -1046,7 +1346,7 @@ class StatusWindow implements IApplicationWork {
 		if (previous != null) { previous.cancel(); }
 		bool canPause = self.canTogglePause(progress);
 		string pauseTitle = progress.paused ? "Resume Downloads" : "Pause Downloads";
-		var file = Menu("File").add(1, "Open Drive Folder", true, false, KeyChord.parse("Primary+O")).addSeparator().add(2, "Close Window", true, false, KeyChord.parse("Primary+W"));
+		var file = Menu("File").add(1, "Open Drive Folder", true, false, KeyChord.parse("Primary+O")).add(5, "Settings\u2026", true, false, KeyChord.parse("Primary+,")).addSeparator().add(2, "Close Window", true, false, KeyChord.parse("Primary+W"));
 		var sync = Menu("Sync").add(3, pauseTitle, canPause, false, KeyChord.parse("Primary+P")).add(4, "Refresh Status", true, false, KeyChord.parse("Primary+R"));
 		var bar = MenuBar("Google Drive").add(file).add(sync);
 		self._menuBarReg = GUI.setMenuBar(bar, StatusMenuDispatch(self), self._actions);
@@ -1080,6 +1380,56 @@ class StatusWindow implements IApplicationWork {
 
 	public IButton keptToggleButton() { return self._keptToggleButton; }
 
+	public IButton settingsButton() { return self._settingsButton.button(); }
+
+	public SearchField heldSearchField() { return self._heldSearch; }
+
+	public Popover settingsPopover() { return self._settingsPopover; }
+
+	public Popover conflictPopover() { return self._conflictPopover; }
+
+	public bool isSyncSpinnerVisible() { return self._syncSpinner.isVisible(); }
+
+	public bool isSyncSpinnerRunning() { return self._syncSpinner.isRunning(); }
+
+	public bool isProgressCardVisible() { return self._showProgress; }
+
+	public bool isRecoveryVisible() { return self._showRecovery; }
+
+	public bool isHeldVisible() { return self._showHeld; }
+
+	public bool isHeldFiltered() { return self._showHeld && (self._heldFilter != HELD_FILTER_ALL || !self._heldSearchQuery.isEmpty()); }
+
+	public string heldSearchQuery() { return self._heldSearchQuery; }
+
+	public int heldTotalCount() { return self._heldEntries.length; }
+
+	public int heldLocalCount() { return self._heldLocalCount; }
+
+	public int heldRemoteCount() { return self._heldRemoteCount; }
+
+	public string selectedHeldPath() { return self._selectedHeldPath; }
+
+	public bool isConflictDetailOpen() { return self._conflictPopover.isVisible(); }
+
+	public bool isSettingsOpen() { return self._settingsPopover.isVisible(); }
+
+	public string currentStateName() { return self._current.state(); }
+
+	public bool isPaused() { return self._current.paused; }
+
+	public bool isHeldSelectionConsistent() {
+		if (self._conflictPopover.isVisible()) {
+			if (!self._showHeld || self._selectedHeldPath.isEmpty() || self._settingsPopover.isVisible()) { return false; }
+		}
+		if (self._selectedHeldPath.isEmpty()) { return true; }
+		if (!self._showHeld) { return false; }
+		for entry in self._filteredHeldEntries {
+			if (entry.path == self._selectedHeldPath) { return true; }
+		}
+		return false;
+	}
+
 	public int heldPageCount() { return (self._filteredHeldEntries.length + 49) / 50; }
 
 	public int heldVisibleRows() { return self._heldRowPool.length; }
@@ -1102,45 +1452,66 @@ class StatusWindow implements IApplicationWork {
 
 	public double heldMinCurrentSizeClearancePx() {
 		double minGap = 9999.0;
+		int poolLen = self._heldRowPool.length;
 		int count = self._heldVisibleRows;
-		if (count > self._heldRowPool.length) { count = self._heldRowPool.length; }
+		if (count > self._heldBoundRowCount) { count = self._heldBoundRowCount; }
+		if (poolLen == 0 || count <= 0) { return 0.0; }
 		for (int i = 0; i < count; i++) {
-			double gap = self._heldRowPool.get(i).currentSizeClearancePx();
+			int slot = (self._heldFirstVisibleRow + i) % poolLen;
+			double gap = self._heldRowPool.get(slot).currentSizeClearancePx();
 			if (gap < minGap) { minGap = gap; }
 		}
-		return count > 0 ? minGap : 0.0;
+		return minGap;
 	}
 
 	public bool heldAnyCurrentClipped() {
+		int poolLen = self._heldRowPool.length;
 		int count = self._heldVisibleRows;
-		if (count > self._heldRowPool.length) { count = self._heldRowPool.length; }
+		if (count > self._heldBoundRowCount) { count = self._heldBoundRowCount; }
+		if (poolLen == 0 || count <= 0) { return false; }
 		for (int i = 0; i < count; i++) {
-			if (self._heldRowPool.get(i).currentClipped()) { return true; }
+			int slot = (self._heldFirstVisibleRow + i) % poolLen;
+			if (self._heldRowPool.get(slot).currentClipped()) { return true; }
 		}
 		return false;
 	}
 
 	public Vector<string> heldDisplayedPaths() {
 		Vector<string> out = [];
+		int poolLen = self._heldRowPool.length;
 		int count = self._heldVisibleRows;
-		if (count > self._heldRowPool.length) { count = self._heldRowPool.length; }
-		for (int i = 0; i < count; i++) { out.push(self._heldRowPool.get(i).displayedPath()); }
+		if (count > self._heldBoundRowCount) { count = self._heldBoundRowCount; }
+		if (poolLen == 0) { return out; }
+		for (int i = 0; i < count; i++) {
+			int slot = (self._heldFirstVisibleRow + i) % poolLen;
+			out.push(self._heldRowPool.get(slot).displayedPath());
+		}
 		return out;
 	}
 
 	public Vector<string> heldDisplayedCurrents() {
 		Vector<string> out = [];
+		int poolLen = self._heldRowPool.length;
 		int count = self._heldVisibleRows;
-		if (count > self._heldRowPool.length) { count = self._heldRowPool.length; }
-		for (int i = 0; i < count; i++) { out.push(self._heldRowPool.get(i).displayedCurrent()); }
+		if (count > self._heldBoundRowCount) { count = self._heldBoundRowCount; }
+		if (poolLen == 0) { return out; }
+		for (int i = 0; i < count; i++) {
+			int slot = (self._heldFirstVisibleRow + i) % poolLen;
+			out.push(self._heldRowPool.get(slot).displayedCurrent());
+		}
 		return out;
 	}
 
 	public Vector<string> heldRowToolTips() {
 		Vector<string> out = [];
+		int poolLen = self._heldRowPool.length;
 		int count = self._heldVisibleRows;
-		if (count > self._heldRowPool.length) { count = self._heldRowPool.length; }
-		for (int i = 0; i < count; i++) { out.push(self._heldRowPool.get(i).rowToolTip()); }
+		if (count > self._heldBoundRowCount) { count = self._heldBoundRowCount; }
+		if (poolLen == 0) { return out; }
+		for (int i = 0; i < count; i++) {
+			int slot = (self._heldFirstVisibleRow + i) % poolLen;
+			out.push(self._heldRowPool.get(slot).rowToolTip());
+		}
 		return out;
 	}
 
@@ -1205,7 +1576,247 @@ class StatusWindow implements IApplicationWork {
 		} else if (action == STATUS_ACTION_TOGGLE_KEPT) {
 			self._keptUserExpanded = !self._keptUserExpanded;
 			self.layout(self._windowW, self._windowH);
+		} else if (action == STATUS_ACTION_TOGGLE_SETTINGS) {
+			self.toggleSettings();
+		} else if (action == STATUS_ACTION_DISMISS_SETTINGS) {
+			self.closeSettings();
+		} else if (action == STATUS_ACTION_RESTORE_SELECTED) {
+			self.restoreSelectedHeld();
+		} else if (action == STATUS_ACTION_APPROVE_SELECTED) {
+			self.approveSelectedHeld();
+		} else if (action == STATUS_ACTION_DISMISS_CONFLICT) {
+			self.dismissConflictDetail();
 		}
+	}
+
+	public bool handleEscapeKey(AppKeyboardEvent event) {
+		if (self._conflictPopover.isVisible()) { return self._conflictPopover.handleKey(event); }
+		if (self._settingsPopover.isVisible()) { return self._settingsPopover.handleKey(event); }
+		return false;
+	}
+
+	public bool focusHeldSearch() {
+		if (!self._showHeld) { return false; }
+		self._heldSearch.focus();
+		return true;
+	}
+
+	private void layoutSettingsPopover() {
+		double innerW = 296.0;
+		self._settingsTitle.arrange(0.0, 0.0, innerW, 20.0);
+		self._settingsMountInfo.arrange(0.0, 28.0, innerW, 17.0);
+		self._settingsCacheInfo.arrange(0.0, 50.0, innerW, 17.0);
+		self._settingsStateInfo.arrange(0.0, 72.0, innerW, 17.0);
+		self._settingsPauseBtn.arrange(0.0, 104.0, 144.0, 28.0);
+		self._settingsRefreshBtn.arrange(152.0, 104.0, 144.0, 28.0);
+		double doneW = self._settingsDoneBtn.fittingWidth();
+		self._settingsDoneBtn.arrange(innerW - doneW, 148.0, doneW, 28.0);
+	}
+
+	private void refreshSettingsPopoverContent() {
+		self._settingsMountInfo.setText(f"Folder: {self._mount}");
+		string cacheText = self._current.cacheLimit > 0LL ? f"Cloud cache limit: {DriveSize.words(self._current.cacheLimit)}" : "Cloud cache: Unlimited";
+		self._settingsCacheInfo.setText(cacheText);
+		self._settingsStateInfo.setText(f"Engine: {self._current.headline()} \u00b7 {DriveCount.words(self._current.pins.length)} kept");
+		bool canPause = self.canTogglePause(self._current);
+		self._settingsPauseBtn.setTitle(self._current.paused ? "Resume Downloads" : "Pause Downloads");
+		self._settingsPauseBtn.setEnabled(canPause);
+	}
+
+	public void openSettings() {
+		self.dismissConflictDetail();
+		self.refreshSettingsPopoverContent();
+		self._settingsPopover.setHostSize(self._windowW, self._windowH);
+		self._settingsPopover.showAt(self._settingsAnchorX, self._settingsAnchorY, 28.0, 28.0, POPOVER_BOTTOM, 6.0);
+	}
+
+	public void closeSettings() { self._settingsPopover.dismiss(); }
+
+	public void toggleSettings() {
+		if (self._settingsPopover.isVisible()) { self.closeSettings(); }
+		else { self.openSettings(); }
+	}
+
+	public void onSettingsDismissed() {}
+
+	private void layoutConflictPopover() {
+		double innerW = 368.0;
+		self._conflictTitle.arrange(0.0, 0.0, 190.0, 20.0);
+		double stateW = self._conflictStatePill.fittingWidth(8.0, 62.0);
+		double originW = self._conflictOriginPill.fittingWidth(8.0, 48.0);
+		self._conflictStatePill.arrange(innerW - stateW, 0.0, stateW, 20.0);
+		self._conflictOriginPill.arrange(innerW - stateW - 6.0 - originW, 0.0, originW, 20.0);
+		self._conflictPathLabel.arrange(0.0, 28.0, innerW, 34.0);
+		self._conflictPrevLabel.arrange(0.0, 68.0, innerW, 17.0);
+		self._conflictCurrLabel.arrange(0.0, 88.0, innerW, 17.0);
+		self._conflictNoteLabel.arrange(0.0, 112.0, innerW, 34.0);
+		double dismissW = self._conflictDismissBtn.fittingWidth();
+		double approveW = self._conflictApproveBtn.fittingWidth();
+		double restoreW = self._conflictRestoreBtn.fittingWidth();
+		self._conflictDismissBtn.arrange(0.0, 166.0, dismissW, 30.0);
+		self._conflictApproveBtn.arrange(innerW - approveW, 166.0, approveW, 30.0);
+		self._conflictRestoreBtn.arrange(innerW - approveW - 8.0 - restoreW, 166.0, restoreW, 30.0);
+	}
+
+	public void onConflictDismissed() {
+		if (!self._selectedHeldPath.isEmpty()) {
+			self._selectedHeldPath = "";
+			self.syncHeldRowSelectionVisuals();
+		}
+	}
+
+	public void dismissConflictDetail() {
+		if (self._conflictPopover.isVisible()) {
+			self._conflictPopover.dismiss();
+		}
+		if (!self._selectedHeldPath.isEmpty()) {
+			self._selectedHeldPath = "";
+			self.syncHeldRowSelectionVisuals();
+		}
+	}
+
+	private void syncHeldRowSelectionVisuals() {
+		for (int i = 0; i < self._heldRowPool.length; i++) {
+			var row = self._heldRowPool.get(i);
+			if (row.rowIndex() < 0) { continue; }
+			row.setSelected(!self._selectedHeldPath.isEmpty() && row.fullPath() == self._selectedHeldPath);
+		}
+	}
+
+	private void reconcileHeldSelection() {
+		if (self._selectedHeldPath.isEmpty()) {
+			if (self._conflictPopover.isVisible()) { self._conflictPopover.dismiss(); }
+			return;
+		}
+		bool stillPresent = false;
+		for entry in self._filteredHeldEntries {
+			if (entry.path == self._selectedHeldPath) {
+				stillPresent = true;
+				break;
+			}
+		}
+		if (!stillPresent) {
+			self._selectedHeldPath = "";
+			if (self._conflictPopover.isVisible()) { self._conflictPopover.dismiss(); }
+		}
+		self.syncHeldRowSelectionVisuals();
+	}
+
+	public bool inspectHeldIndex(int filteredIndex) {
+		if (!self._showHeld || filteredIndex < 0 || filteredIndex >= self._filteredHeldEntries.length) { return false; }
+		return self.inspectHeldPath(self._filteredHeldEntries.get(filteredIndex).path);
+	}
+
+	public bool inspectHeldPath(string path) {
+		if (!self._showHeld || path.isEmpty()) { return false; }
+		HeldEntry? target = null;
+		int matchIndex = -1;
+		for (int i = 0; i < self._filteredHeldEntries.length; i++) {
+			if (self._filteredHeldEntries.get(i).path == path) {
+				target = self._filteredHeldEntries.get(i);
+				matchIndex = i;
+				break;
+			}
+		}
+		if (target == null) { return false; }
+		self.closeSettings();
+		self._selectedHeldPath = target.path;
+		self.syncHeldRowSelectionVisuals();
+
+		self._conflictTitle.setText(target.isReplaced() ? "Conflict Detail" : "Held Deletion Detail");
+		if (target.isLocal()) { self._conflictOriginPill.setBadge("Here", StudioColors.bluePillBorder(), StudioColors.bluePillBg()); }
+		else { self._conflictOriginPill.setBadge("Drive", StudioColors.amberPillBorder(), StudioColors.amberPillBg()); }
+		if (target.isReplaced()) { self._conflictStatePill.setBadge("Replaced", StudioColors.amberPillBorder(), StudioColors.amberPillBg()); }
+		else { self._conflictStatePill.setBadge("Deleted", StudioColors.redPillBorder(), StudioColors.redPillBg()); }
+
+		self._conflictPathLabel.setText(target.path);
+		string prevSize = target.wasHolds().isEmpty() ? "" : f" \u00b7 {target.wasHolds()}";
+		string prevWhen = target.wasWhen().isEmpty() ? "Unknown time" : target.wasWhen();
+		self._conflictPrevLabel.setText(f"Previous: {prevWhen}{prevSize}");
+		string currSize = target.nowHolds().isEmpty() ? "" : f" \u00b7 {target.nowHolds()}";
+		self._conflictCurrLabel.setText(f"Current: {target.currentLabel(false)}{currSize}");
+		if (target.isReplaced()) {
+			self._conflictNoteLabel.setText("A newer version replaced this entry while deletions were held. Restore keeps the previous version; Allow Deletion accepts the change.");
+		} else {
+			self._conflictNoteLabel.setText(target.originTip() + ".");
+		}
+		self._conflictRestoreBtn.setEnabled(true);
+		self._conflictApproveBtn.setEnabled(true);
+		self.layoutConflictPopover();
+
+		double rowOffset = (double)((matchIndex % 50) + 1) * 28.0;
+		double anchorY = Math.minDouble(self._windowH - 60.0, self._heldCardY + 29.0 + rowOffset);
+		double anchorX = Math.maxDouble(24.0, (self._windowW - 396.0) * 0.5);
+		self._conflictPopover.setHostSize(self._windowW, self._windowH);
+		self._conflictPopover.showAt(anchorX, anchorY, 180.0, 28.0, POPOVER_BOTTOM, 8.0);
+		return true;
+	}
+
+	private void removeHeldEntryByPath(string path) {
+		Vector<HeldEntry> remaining = [];
+		for entry in self._heldEntries {
+			if (entry.path != path) { remaining.push(entry); }
+		}
+		self._heldEntries = remaining;
+		self._heldLocalCount = HeldList.localCount(remaining);
+		self._heldRemoteCount = remaining.length - self._heldLocalCount;
+		self._listedHeldText = HeldList.text(remaining);
+		if ((self._heldFilter == HELD_FILTER_HERE && self._heldLocalCount == 0) || (self._heldFilter == HELD_FILTER_DRIVE && self._heldRemoteCount == 0)) {
+			self._heldFilter = HELD_FILTER_ALL;
+		}
+		self.dismissConflictDetail();
+		self.rebuildFilteredHeldEntries();
+		self.updateHeldFilterControls();
+		self.updateHeldSummaryLabel();
+		self.bindHeldPageRows(self.heldPathColumnWidth(self._windowW));
+		self._keepLocal.setVisible(self._heldLocalCount > 0);
+		self._keepLocal.setEnabled(self._heldLocalCount > 0);
+		self.applyHeaderSemantics(self._current);
+		self.layout(self._windowW, self._windowH);
+	}
+
+	public bool restoreSelectedHeld() {
+		string path = self._selectedHeldPath;
+		if (!self._showHeld || path.isEmpty()) { return false; }
+		self.submitCommand("drive keep > /dev/null 2>&1");
+		self.removeHeldEntryByPath(path);
+		return true;
+	}
+
+	public bool approveSelectedHeld() {
+		string path = self._selectedHeldPath;
+		if (!self._showHeld || path.isEmpty()) { return false; }
+		self.submitCommand("drive resume > /dev/null 2>&1");
+		self.removeHeldEntryByPath(path);
+		return true;
+	}
+
+	public void setHeldSearchQuery(string query) {
+		string normalized = query == null ? "" : query.trim().toLower();
+		if (normalized == self._heldSearchQuery) { return; }
+		self._heldSearchQuery = normalized;
+		self._heldPage = 0;
+		self.rebuildFilteredHeldEntries();
+		self.reconcileHeldSelection();
+		self.updateHeldSummaryLabel();
+		self.bindHeldPageRows(self.heldPathColumnWidth(self._windowW));
+		self._heldScroll.scrollTo(0.0);
+		self.layout(self._windowW, self._windowH);
+	}
+
+	public void clearHeldFilter() {
+		if (self._heldFilter == HELD_FILTER_ALL && self._heldSearchQuery.isEmpty() && self._heldSearch.query().isEmpty()) { return; }
+		self._heldFilter = HELD_FILTER_ALL;
+		self._heldSearchQuery = "";
+		self._heldSearch.setQuery("", false);
+		self._heldPage = 0;
+		self.rebuildFilteredHeldEntries();
+		self.reconcileHeldSelection();
+		self.updateHeldFilterControls();
+		self.updateHeldSummaryLabel();
+		self.bindHeldPageRows(self.heldPathColumnWidth(self._windowW));
+		self._heldScroll.scrollTo(0.0);
+		self.layout(self._windowW, self._windowH);
 	}
 
 	private @ui(blocking) void confirmAllowDeletions() {
@@ -1272,6 +1883,7 @@ class StatusWindow implements IApplicationWork {
 		self._heldFilter = filter;
 		self._heldPage = 0;
 		self.rebuildFilteredHeldEntries();
+		self.reconcileHeldSelection();
 		self.updateHeldFilterControls();
 		self.updateHeldSummaryLabel();
 		self.bindHeldPageRows(self.heldPathColumnWidth(self._windowW));
@@ -1285,7 +1897,7 @@ class StatusWindow implements IApplicationWork {
 			self._heldSummary.setText("Listing held deletions\u2026");
 			return;
 		}
-		if (self._heldFilter == HELD_FILTER_ALL) {
+		if (self._heldFilter == HELD_FILTER_ALL && self._heldSearchQuery.isEmpty()) {
 			self._heldSummary.setText(HeldList.countSummary(self._heldEntries));
 		} else {
 			int shown = self._filteredHeldEntries.length;
@@ -1296,10 +1908,12 @@ class StatusWindow implements IApplicationWork {
 
 	private void rebuildFilteredHeldEntries() {
 		Vector<HeldEntry> matched = [];
+		bool hasQuery = !self._heldSearchQuery.isEmpty();
 		for entry in self._heldEntries {
-			if (self._heldFilter == HELD_FILTER_ALL) { matched.push(entry); }
-			else if (self._heldFilter == HELD_FILTER_HERE && entry.isLocal()) { matched.push(entry); }
-			else if (self._heldFilter == HELD_FILTER_DRIVE && !entry.isLocal()) { matched.push(entry); }
+			bool originOk = self._heldFilter == HELD_FILTER_ALL || (self._heldFilter == HELD_FILTER_HERE && entry.isLocal()) || (self._heldFilter == HELD_FILTER_DRIVE && !entry.isLocal());
+			if (!originOk) { continue; }
+			if (hasQuery && !entry.path.toLower().contains(self._heldSearchQuery)) { continue; }
+			matched.push(entry);
 		}
 		self._filteredHeldEntries = matched;
 	}
@@ -1370,7 +1984,7 @@ class StatusWindow implements IApplicationWork {
 		return Math.maxDouble(120.0, innerW - 12.0 - 26.0 - fixedW);
 	}
 
-	// Populates up to 50 pooled HeldRowViews for the current filtered page in O(N) with zero leaked views.
+	// Updates page metadata and virtualized held rows in O(visible) with ring-buffer reuse.
 	private void bindHeldPageRows(double pathW) {
 		int total = self._filteredHeldEntries.length;
 		int start = self._heldPage * 50;
@@ -1380,21 +1994,13 @@ class StatusWindow implements IApplicationWork {
 		}
 		int count = total - start;
 		if (count > 50) { count = 50; }
-		while (self._heldRowPool.length < count) {
-			var row = HeldRowView();
-			self._heldListContainer.attach(row.view());
-			row.bindHover(self._actions);
-			self._heldRowPool.push(row);
-		}
-		for (int index = 0; index < count; index++) {
-			HeldRowView row = self._heldRowPool.get(index);
-			row.bind(self._filteredHeldEntries.get(start + index), index, pathW);
-			row.setVisible(true);
-		}
-		for (int index = count; index < self._heldRowPool.length; index++) {
-			self._heldRowPool.get(index).setVisible(false);
-		}
+		if (count < 0) { count = 0; }
 		self._heldContentH = (double)count * 28.0;
+		self._lastHeldPathW = pathW;
+
+		// Invalidate previously bound slot indices so the following layout() binds and arranges
+		// only the visible viewport window in one single pass.
+		for row in self._heldRowPool { row.clearBound(); }
 
 		bool hasPages = total > 50;
 		int end = start + count;
@@ -1409,6 +2015,74 @@ class StatusWindow implements IApplicationWork {
 			self._heldPageInfo.setText(f"Showing {DriveCount.words(start + 1)} to {DriveCount.words(end)} of {DriveCount.words(total)}{filterTag}");
 		}
 		self.updateHeldActionCopy();
+	}
+
+	// Ring-buffer viewport virtualization: only binds and arranges the visible window (+2 buffer rows).
+	// Scrolling by 1 row rebinds exactly 1 slot in O(1); resizing arranges only visible rows.
+	private void syncVirtualizedHeldRows(bool arrangeAllVisible) {
+		int pageStart = self._heldPage * 50;
+		int pageCount = self._filteredHeldEntries.length - pageStart;
+		if (pageCount > 50) { pageCount = 50; }
+		if (pageCount < 0) { pageCount = 0; }
+
+		double scrollY = self._heldScroll.scrollOffset();
+		int first = (int)Math.floorDouble(scrollY / 28.0);
+		if (first < 0) { first = 0; }
+		if (pageCount > 0 && first >= pageCount) { first = pageCount - 1; }
+
+		int windowSlots = (self._heldViewportRows > 0 ? self._heldViewportRows : 10) + 2;
+		int needed = pageCount - first;
+		if (needed > windowSlots) { needed = windowSlots; }
+		if (needed < 0) { needed = 0; }
+
+		bool grewPool = false;
+		while (self._heldRowPool.length < needed) {
+			var row = HeldRowView();
+			row.setVisible(false);
+			self._heldListContainer.attach(row.view());
+			row.bindEvents(self, self._actions);
+			self._heldRowPool.push(row);
+			grewPool = true;
+		}
+		if (grewPool) {
+			for row in self._heldRowPool { row.clearBound(); }
+			arrangeAllVisible = true;
+		}
+
+		int poolLen = self._heldRowPool.length;
+		self._heldFirstVisibleRow = first;
+		self._heldBoundRowCount = needed;
+		if (poolLen == 0) { return; }
+
+		Vector<bool> usedSlots = [];
+		for (int s = 0; s < poolLen; s++) { usedSlots.push(false); }
+
+		for (int i = 0; i < needed; i++) {
+			int rowInPage = first + i;
+			int slot = rowInPage % poolLen;
+			usedSlots.set(slot, true);
+			HeldRowView row = self._heldRowPool.get(slot);
+			HeldEntry entry = self._filteredHeldEntries.get(pageStart + rowInPage);
+			bool isSelected = !self._selectedHeldPath.isEmpty() && entry.path == self._selectedHeldPath;
+			bool needsBind = row.rowIndex() != rowInPage || row.fullPath() != entry.path;
+			if (needsBind) {
+				row.bind(entry, rowInPage, self._lastHeldPathW, isSelected);
+			} else {
+				row.setSelected(isSelected);
+			}
+			row.setVisible(true);
+			if (needsBind || arrangeAllVisible) {
+				row.arrange((double)rowInPage * 28.0, self._lastHeldRowPanelW, self._lastHeldPathW, self._lastHeldOriginW, self._lastHeldPrevW, self._lastHeldCurrW, self._lastHeldSizeW);
+			}
+		}
+
+		for (int s = 0; s < poolLen; s++) {
+			if (!usedSlots.get(s)) {
+				HeldRowView idle = self._heldRowPool.get(s);
+				idle.setVisible(false);
+				idle.clearBound();
+			}
+		}
 	}
 
 	// Reconciles pooled kept-folder row views in place when progress.pins changes; zero churn on live transitions.
@@ -1539,6 +2213,7 @@ class StatusWindow implements IApplicationWork {
 				}
 				self._heldPage = 0;
 				self.rebuildFilteredHeldEntries();
+				self.reconcileHeldSelection();
 				self.updateHeldFilterControls();
 				self.bindHeldPageRows(self.heldPathColumnWidth(self._windowW));
 				self._heldScroll.scrollTo(0.0);
@@ -1550,10 +2225,13 @@ class StatusWindow implements IApplicationWork {
 			self._allowDeletions.setEnabled(true);
 		} else {
 			if (prevHeld) { self._heldClearedNotice = true; }
+			self.dismissConflictDetail();
 			self._showHeld = false;
 			self._heldEntries = [];
 			self._filteredHeldEntries = [];
 			self._heldFilter = HELD_FILTER_ALL;
+			self._heldSearchQuery = "";
+			self._heldSearch.setQuery("", false);
 			self._heldLocalCount = 0;
 			self._heldRemoteCount = 0;
 			self._listedHeldText = "\n";
@@ -1561,6 +2239,7 @@ class StatusWindow implements IApplicationWork {
 
 		self._heldHeading.setVisible(self._showHeld);
 		self._heldSummary.setVisible(self._showHeld);
+		self._heldSearch.root().setVisible(self._showHeld && self._heldEntries.length > 0);
 		self._heldFilterCard.setVisible(self._showHeld && self._heldEntries.length > 0);
 		self._heldCard.setVisible(self._showHeld);
 
@@ -1648,6 +2327,8 @@ class StatusWindow implements IApplicationWork {
 			self.installMenuBar(progress);
 		}
 
+		if (self._settingsPopover.isVisible()) { self.refreshSettingsPopoverContent(); }
+
 		// Mode transition min-size & responsive auto-fit
 		bool modeChanged = self._showHeld != self._wasHeldMode;
 		if (modeChanged) {
@@ -1672,6 +2353,14 @@ class StatusWindow implements IApplicationWork {
 				self._window.setContentSize(targetW, idealH);
 				self._inProgrammaticResize = false;
 			}
+		} else if (self._windowW < minW || self._windowH < minH) {
+			double clampedW = Math.maxDouble(minW, self._windowW);
+			double clampedH = Math.maxDouble(minH, self._windowH);
+			self._inProgrammaticResize = true;
+			self._windowW = clampedW;
+			self._windowH = clampedH;
+			self._window.setContentSize(clampedW, clampedH);
+			self._inProgrammaticResize = false;
 		}
 		self.layout(self._windowW, self._windowH);
 	}
@@ -1725,7 +2414,7 @@ class StatusWindow implements IApplicationWork {
 
 		// Held deletions panel (always anchored to unfiltered total so filtering never shifts window height)
 		if (self._showHeld) {
-			y += 16.0 + 24.0 + 8.0;
+			y += 16.0 + 20.0 + 6.0 + 26.0 + 8.0;
 			int total = self._heldEntries.length;
 			int pageRows = total > 50 ? 50 : total;
 			if (pageRows < 1) { pageRows = 1; }
@@ -1761,9 +2450,13 @@ class StatusWindow implements IApplicationWork {
 		double contentW = Math.maxDouble(240.0, width - pad * 2.0);
 		double y = pad;
 
-		// 1. Semantic Status Header
+		// 1. Semantic Status Header (status indicator + headline + status pill + Settings gear)
+		double gearW = 26.0;
+		self._settingsAnchorX = width - pad - gearW;
+		self._settingsAnchorY = y;
+		self._settingsButton.arrange(self._settingsAnchorX, y, gearW, 26.0);
 		double pillW = self._statusPill.fittingWidth(10.0, 62.0);
-		self._statusPill.arrange(width - pad - pillW, y + 2.0, pillW, 22.0);
+		self._statusPill.arrange(self._settingsAnchorX - 8.0 - pillW, y + 2.0, pillW, 22.0);
 
 		double headlineX = pad;
 		if (self._syncSpinner.isVisible()) {
@@ -1773,10 +2466,16 @@ class StatusWindow implements IApplicationWork {
 			self._statusDot.arrange(pad, y + 8.0, 10.0, 10.0);
 			headlineX = pad + 18.0;
 		}
-		self._headline.arrange(headlineX, y, Math.maxDouble(100.0, width - pad - pillW - 10.0 - headlineX), 24.0);
+		self._headline.arrange(headlineX, y, Math.maxDouble(100.0, self._settingsAnchorX - 8.0 - pillW - 10.0 - headlineX), 24.0);
 		y += 24.0 + (compactHeld ? 3.0 : (compact ? 4.0 : 6.0));
 
-		double detailH = PathFormat.measureWrappedHeight(self._detail, contentW, 18.0);
+		string detailTxt = self._detail.text();
+		if (detailTxt != self._cachedDetailText || Math.absDouble(contentW - self._cachedDetailW) >= 16.0) {
+			self._cachedDetailText = detailTxt;
+			self._cachedDetailW = contentW;
+			self._cachedDetailH = PathFormat.measureWrappedHeight(self._detail, contentW, 18.0);
+		}
+		double detailH = self._cachedDetailH;
 		self._detail.arrange(pad, y, contentW, detailH);
 		y += detailH;
 
@@ -1831,7 +2530,13 @@ class StatusWindow implements IApplicationWork {
 		double footerTopPad = compactHeld ? 8.0 : (compact ? 10.0 : 12.0);
 		double footerH = 1.0 + footerTopPad + btnH + footerBottomPad;
 		double footerDividerY = height - footerH;
-		double footH = PathFormat.measureWrappedHeight(self._footnote, contentW, 16.0);
+		string footTxt = self._footnote.text();
+		if (footTxt != self._cachedFootText || Math.absDouble(contentW - self._cachedFootW) >= 16.0) {
+			self._cachedFootText = footTxt;
+			self._cachedFootW = contentW;
+			self._cachedFootH = PathFormat.measureWrappedHeight(self._footnote, contentW, 16.0);
+		}
+		double footH = self._cachedFootH;
 		double footGapBelow = compactHeld ? 7.0 : (compact ? 10.0 : 14.0);
 		double footGapAbove = compactHeld ? 6.0 : (compact ? 8.0 : 12.0);
 		double footY = footerDividerY - footGapBelow - footH;
@@ -1847,38 +2552,47 @@ class StatusWindow implements IApplicationWork {
 		self._heldActionBarY = 0.0;
 		if (self._showHeld) {
 			y += sectionGap;
-			double filterW = 0.0;
+			if (self._cachedHeldHeadingW < 0.0) { self._cachedHeldHeadingW = Math.ceilDouble(self._heldHeading.fittingWidth()); }
+			double headW = self._cachedHeldHeadingW;
+			self._heldHeading.arrange(pad, y, headW, 18.0);
+			double sumX = pad + headW + 10.0;
+			self._heldSummary.arrange(sumX, y + 1.0, Math.maxDouble(80.0, width - pad - sumX), 17.0);
+			y += 20.0 + (compactHeld ? 4.0 : 6.0);
+
 			bool showFilter = self._heldEntries.length > 0;
+			self._heldSearch.root().setVisible(showFilter);
 			self._heldFilterCard.setVisible(showFilter);
 			if (showFilter) {
 				double allW = self._filterAll.fittingWidth();
 				double hereW = self._filterHere.fittingWidth();
 				double driveW = self._filterDrive.fittingWidth();
 				double innerFilterW = 2.0 + allW + 2.0 + hereW + 2.0 + driveW + 2.0;
-				filterW = innerFilterW + 2.0;
-				self._heldFilterCard.arrange(width - pad - filterW, y, filterW, 24.0);
+				double filterW = innerFilterW + 2.0;
+				self._heldFilterCard.arrange(width - pad - filterW, y + 1.0, filterW, 24.0);
 				self._filterAll.arrange(2.0, 2.0, allW, 18.0);
 				self._filterHere.arrange(4.0 + allW, 2.0, hereW, 18.0);
 				self._filterDrive.arrange(6.0 + allW + hereW, 2.0, driveW, 18.0);
+				double searchW = Math.maxDouble(140.0, contentW - filterW - 10.0);
+				self._heldSearch.setFrame(pad, y, searchW, 26.0);
+				y += 26.0 + (compactHeld ? 5.0 : 8.0);
 			}
-
-			double headW = Math.ceilDouble(self._heldHeading.fittingWidth());
-			self._heldHeading.arrange(pad, y + 3.0, headW, 18.0);
-			double sumX = pad + headW + 10.0;
-			double sumRight = showFilter ? (width - pad - filterW - 10.0) : (width - pad);
-			self._heldSummary.arrange(sumX, y + 4.0, Math.maxDouble(60.0, sumRight - sumX), 17.0);
-			y += 24.0 + (compactHeld ? 5.0 : 8.0);
 
 			double innerW = Math.maxDouble(200.0, contentW - 2.0);
 			bool hasPages = self._filteredHeldEntries.length > 50;
 			double pageChromeH = hasPages ? 35.0 : 0.0;
 
-			// Measure action bar height (always shows safety note cleanly, 1 or 2 lines).
+			// Measure action bar height once (always shows safety note cleanly, 1 or 2 lines).
 			double allowW = self._allowDeletions.fittingWidth();
-			double buttonsRightW = allowW + 12.0;
-			if (self._heldLocalCount > 0) { buttonsRightW += 8.0 + self._keepLocal.fittingWidth(); }
+			double keepW = self._heldLocalCount > 0 ? self._keepLocal.fittingWidth() : 0.0;
+			double buttonsRightW = allowW + 12.0 + (self._heldLocalCount > 0 ? (8.0 + keepW) : 0.0);
 			double noteAvailW = Math.maxDouble(100.0, innerW - 12.0 - buttonsRightW - 12.0);
-			double noteH = PathFormat.measureWrappedHeight(self._heldFooterNote, noteAvailW, 16.0);
+			string heldNoteTxt = self._heldFooterNote.text();
+			if (heldNoteTxt != self._cachedHeldNoteText || Math.absDouble(noteAvailW - self._cachedHeldNoteW) >= 16.0) {
+				self._cachedHeldNoteText = heldNoteTxt;
+				self._cachedHeldNoteW = noteAvailW;
+				self._cachedHeldNoteH = PathFormat.measureWrappedHeight(self._heldFooterNote, noteAvailW, 16.0);
+			}
+			double noteH = self._cachedHeldNoteH;
 			double actionBarH = Math.maxDouble(compactHeld ? 44.0 : 46.0, noteH + 14.0);
 
 			double minKeptBlock = 0.0;
@@ -1902,6 +2616,7 @@ class StatusWindow implements IApplicationWork {
 			self._heldViewportH = (double)viewportRows * 28.0;
 
 			double heldCardY = y;
+			self._heldCardY = heldCardY;
 			double cardH = heldChromeH + self._heldViewportH;
 			self._heldCard.arrange(pad, heldCardY, contentW, cardH);
 
@@ -1929,26 +2644,32 @@ class StatusWindow implements IApplicationWork {
 			hx += prevW;
 			self._colNowWhen.arrange(hx + 2.0, 6.0, currW - 4.0, 16.0);
 			hx += currW;
-			double sHeaderW = Math.ceilDouble(self._colSize.fittingWidth());
+			if (self._cachedColSizeW < 0.0) { self._cachedColSizeW = Math.ceilDouble(self._colSize.fittingWidth()); }
+			double sHeaderW = self._cachedColSizeW;
 			double sizeRightX = hx + sizeW;
 			self._heldSizeRightX = sizeRightX;
 			self._colSize.arrange(sizeRightX - sHeaderW, 6.0, sHeaderW, 16.0);
 
 			self._heldHeaderDivider.arrange(0.0, 28.0, innerW, 1.0);
 
-			// Scroll viewport (exact integer multiple of 28 px; matching rows anchored at top when filtered)
+			// Scroll viewport (exact integer multiple of 28 px; virtualized ring-buffer rows)
 			self._heldScroll.arrange(0.0, 29.0, innerW, self._heldViewportH);
 			double contentH = Math.maxDouble(self._heldViewportH, self._heldContentH);
 			self._heldScroll.setContentSize(innerW, contentH);
 			self._heldListContainer.arrange(0.0, 0.0, innerW, contentH);
 
+			self._lastHeldRowPanelW = rowPanelW;
+			self._lastHeldPathW = pathW;
+			self._lastHeldOriginW = originW;
+			self._lastHeldPrevW = prevW;
+			self._lastHeldCurrW = currW;
+			self._lastHeldSizeW = sizeW;
+			self.syncVirtualizedHeldRows(true);
+
 			int start = self._heldPage * 50;
 			int count = self._filteredHeldEntries.length - start;
 			if (count > 50) { count = 50; }
 			if (count < 0) { count = 0; }
-			for (int index = 0; index < count && index < self._heldRowPool.length; index++) {
-				self._heldRowPool.get(index).arrange((double)index * 28.0, rowPanelW, pathW, originW, prevW, currW, sizeW);
-			}
 			bool showRowsEndRule = count > 0 && (double)count * 28.0 < self._heldViewportH - 0.5;
 			self._heldRowsEndDivider.setVisible(showRowsEndRule);
 			if (showRowsEndRule) {
@@ -1990,14 +2711,12 @@ class StatusWindow implements IApplicationWork {
 			double actionBtnY = Math.floorDouble((actionBarH - 30.0) / 2.0);
 			self._allowDeletions.arrange(rightX, actionBtnY, allowW, 30.0);
 			if (self._heldLocalCount > 0) {
-				double keepW = self._keepLocal.fittingWidth();
 				rightX -= 8.0 + keepW;
 				self._keepLocal.arrange(rightX, actionBtnY, keepW, 30.0);
 			}
 			double finalNoteW = Math.maxDouble(80.0, rightX - 12.0 - 12.0);
-			double finalNoteH = PathFormat.measureWrappedHeight(self._heldFooterNote, finalNoteW, 16.0);
 			self._heldFooterNote.setVisible(true);
-			self._heldFooterNote.arrange(12.0, Math.floorDouble((actionBarH - finalNoteH) / 2.0), finalNoteW, finalNoteH);
+			self._heldFooterNote.arrange(12.0, Math.floorDouble((actionBarH - noteH) / 2.0), finalNoteW, noteH);
 
 			y += cardH;
 		}
@@ -2015,7 +2734,8 @@ class StatusWindow implements IApplicationWork {
 			self._keptToggleCard.setVisible(true);
 			self._keptToggleCard.arrange(pad, y, contentW, 26.0);
 			double tInnerW = Math.maxDouble(120.0, contentW - 2.0);
-			double hintW = Math.ceilDouble(self._keptToggleHint.fittingWidth());
+			if (self._cachedKeptToggleHintW < 0.0) { self._cachedKeptToggleHintW = Math.ceilDouble(self._keptToggleHint.fittingWidth()); }
+			double hintW = self._cachedKeptToggleHintW;
 			self._keptToggleHint.arrange(tInnerW - 12.0 - hintW, 4.0, hintW, 16.0);
 			self._keptToggleLabel.arrange(12.0, 4.0, Math.maxDouble(80.0, tInnerW - 24.0 - hintW - 8.0), 16.0);
 			self._keptToggleButton.arrange(0.0, 0.0, tInnerW, 24.0);
@@ -2030,7 +2750,8 @@ class StatusWindow implements IApplicationWork {
 			self._keptStalePill.setVisible(showKeptPill && !showCollapse);
 			self._keptCollapseBtn.setVisible(showCollapse);
 
-			double keptHeadW = Math.ceilDouble(self._keptHeading.fittingWidth());
+			if (self._cachedKeptHeadingW < 0.0) { self._cachedKeptHeadingW = Math.ceilDouble(self._keptHeading.fittingWidth()); }
+			double keptHeadW = self._cachedKeptHeadingW;
 			self._keptHeading.arrange(pad, y + 2.0, keptHeadW, 18.0);
 			double countPillW = self._keptCountPill.fittingWidth(7.0, 26.0);
 			self._keptCountPill.arrange(pad + keptHeadW + 8.0, y + 1.0, countPillW, 20.0);
@@ -2101,15 +2822,25 @@ class StatusWindow implements IApplicationWork {
 		self._openButton.arrange(pad, btnY, openW, btnH);
 		self._pauseButton.arrange(pad + openW + 8.0, btnY, pauseW, btnH);
 		self._closeButton.arrange(width - pad - closeW, btnY, closeW, btnH);
+
+		// 7. Keep visible anchored popovers clamped to updated host bounds
+		if (self._settingsPopover.isVisible()) { self._settingsPopover.setHostSize(width, height); }
+		if (self._conflictPopover.isVisible()) { self._conflictPopover.setHostSize(width, height); }
 	}
 
 	public void updateHeldScrollThumb() {
 		if (self._heldContentH <= self._heldViewportH + 0.5) { return; }
+		double offset = self._heldScroll.scrollOffset();
+		int first = (int)Math.floorDouble(offset / 28.0);
+		if (first < 0) { first = 0; }
+		if (first != self._heldFirstVisibleRow) {
+			self.syncVirtualizedHeldRows(false);
+		}
 		double trackH = Math.maxDouble(16.0, self._heldViewportH - 4.0);
 		double ratio = self._heldViewportH / self._heldContentH;
 		double thumbH = Math.maxDouble(22.0, Math.floorDouble(trackH * ratio));
 		double maxOffset = Math.maxDouble(1.0, self._heldContentH - self._heldViewportH);
-		double progress = Math.maxDouble(0.0, Math.minDouble(1.0, self._heldScroll.scrollOffset() / maxOffset));
+		double progress = Math.maxDouble(0.0, Math.minDouble(1.0, offset / maxOffset));
 		double thumbY = Math.floorDouble((trackH - thumbH) * progress);
 		self._heldScrollThumb.arrange(0.0, thumbY, 6.0, thumbH);
 	}
@@ -2131,9 +2862,20 @@ class StatusWindow implements IApplicationWork {
 	}
 
 	public void close() {
+		ICallbackRegistration? timer = self._timer;
+		self._timer = null;
+		if (timer != null) { timer.cancel(); }
+		ICallbackRegistration? menuReg = self._menuBarReg;
+		self._menuBarReg = null;
+		if (menuReg != null) { menuReg.cancel(); }
+		self._settingsPopover.dismiss();
+		self._conflictPopover.dismiss();
 		self._contextScope.cancel();
 		self._syncSpinner.setRunning(false);
-		for row in self._keptRows { row.scope().cancel(); }
+		for row in self._keptRows {
+			row.setVisible(false);
+			row.scope().cancel();
+		}
 		BackgroundJobExecutor? worker = self._worker;
 		self._worker = null;
 		if (worker != null) { worker.close(BACKGROUND_JOBS_CANCEL_PENDING); }

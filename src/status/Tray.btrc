@@ -45,6 +45,10 @@ class DriveTray {
 	}
 
 	public int run() {
+		if (!SystemTray.isAvailable()) {
+			Console.error("drive-tray: system tray is not available on this platform");
+			return 0;
+		}
 		try {
 			self.tray.show();
 		} catch (string error) {  // no session to show it in

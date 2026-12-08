@@ -4,11 +4,13 @@ import Library.Media.Image;
 import Library.System.Platform;
 import Library.UI.Native;
 import Library.UI.Native.IButton;
+import Library.UI.Native.IImageView;
 import Library.UI.Native.ILabel;
 import Library.UI.Native.IPanel;
 import Library.UI.Native.IWindow;
 import Library.UI.Native.KeyChords;
 import Library.UI.Native.Menu;
+import Library.UI.Native.SymbolRasterizer;
 
 import ../ui/Theme.btrc;
 
@@ -97,9 +99,8 @@ class AskKeys implements IWindowKeyHandler {
 class AskDialog {
 	private IWindow _window;
 	private IPanel _root;
-	private BorderedCard _badgeCard;
-	private IPanel _badgeDisc;
-	private ILabel _badgeGlyph;
+	private IPanel _badgePanel;
+	private IImageView _badgeIcon;
 	private ILabel _question;
 	private ILabel _detail;
 	private IPanel _divider;
@@ -113,19 +114,18 @@ class AskDialog {
 	public AskDialog(string label, IAskResponder responder, CallbackScope actions, bool installMenu = true) {
 		self._window = GUI.createWindow("Download Permission", 480.0, 200.0);
 		self._window.setMinimumContentSize(440.0, 185.0);
+		self._window.setDarkAppearance(true);
 
 		self._root = GUI.createPanel(StudioColors.base(), 0.0);
 		self._root.setDarkAppearance(true);
 
-		self._badgeCard = BorderedCard(StudioColors.amberPillBorder(), StudioColors.amberPillBg(), 10.0);
-		self._badgeDisc = GUI.createPanel(StudioColors.amber(), 11.0);
-		self._badgeDisc.setDarkAppearance(true);
-		self._badgeGlyph = GUI.createLabel("!");
-		self._badgeGlyph.setFont(14.0, true);
-		self._badgeGlyph.setCentered(true);
-		self._badgeDisc.attach(self._badgeGlyph);
-		self._badgeCard.inner().attach(self._badgeDisc);
-		self._root.attach(self._badgeCard.outer());
+		self._badgePanel = GUI.createPanel(StudioColors.amberPillBg(), 10.0);
+		self._badgePanel.setDarkAppearance(true);
+		self._badgePanel.setBorder(StudioColors.amberPillBorder(), 1.0);
+		self._badgeIcon = GUI.createImageView();
+		self._badgeIcon.setImageHandle(SymbolRasterizer.rasterizeHandle(SYMBOL_WARNING, 64, StudioColors.amber()));
+		self._badgePanel.attach(self._badgeIcon);
+		self._root.attach(self._badgePanel);
 
 		self._question = GUI.createLabel(f"Allow \"{label}\" to download files from Google Drive?");
 		self._question.setFont(15.0, true);
@@ -202,10 +202,8 @@ class AskDialog {
 
 		double pad = 20.0;
 		double badgeSize = 40.0;
-		self._badgeCard.arrange(pad, pad, badgeSize, badgeSize);
-		self._badgeDisc.arrange(8.0, 8.0, 22.0, 22.0);
-		double glyphH = Math.minDouble(20.0, Math.maxDouble(16.0, Math.ceilDouble(self._badgeGlyph.fittingHeight())));
-		self._badgeGlyph.arrange(0.0, Math.floorDouble((22.0 - glyphH) / 2.0), 22.0, glyphH);
+		self._badgePanel.arrange(pad, pad, badgeSize, badgeSize);
+		self._badgeIcon.arrange(6.0, 6.0, 26.0, 26.0);
 
 		double textX = pad + badgeSize + 16.0;
 		double textW = Math.maxDouble(180.0, width - textX - pad);

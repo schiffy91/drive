@@ -3,9 +3,12 @@ import Library.Interop.Callback;
 import Library.Media.Image;
 import Library.UI.Native;
 import Library.UI.Native.IButton;
+import Library.UI.Native.IImageHandle;
+import Library.UI.Native.IImageView;
 import Library.UI.Native.ILabel;
 import Library.UI.Native.IPanel;
 import Library.UI.Native.IView;
+import Library.UI.Native.SymbolRasterizer;
 
 // Dark-studio visual tokens shared by the Drive status window and permission alert.
 class StudioColors {
@@ -109,6 +112,12 @@ class StudioColors {
 	class RGBA segmentActive() { return RGBA(68, 68, 74, 255); }  // #44444A
 
 	class RGBA segmentHover() { return RGBA(50, 50, 56, 255); }  // #323238
+
+	class RGBA primaryText() { return RGBA(238, 238, 242, 255); }  // #EEEEF2
+
+	class RGBA rowSelected() { return RGBA(26, 54, 90, 255); }  // #1A365A
+
+	class RGBA rowSelectedBorder() { return RGBA(48, 114, 196, 255); }  // #3072C4
 }
 
 // A 1 px hairline-bordered rounded card surface.
@@ -143,38 +152,49 @@ class BorderedCard {
 	}
 }
 
-// Compact rounded status pill with a 1 px tinted border and centered label.
+// Compact rounded status pill backed by one native bordered panel and a centered label.
 class StatusPill {
-	private BorderedCard _card;
+	private IPanel _panel;
 	private ILabel _label;
 	private double _fontSize;
+	private double _cachedTextW = -1.0;
+	private double _cachedTextH = -1.0;
 
 	public StatusPill(string text, RGBA border, RGBA fill, double fontSize = 11.0, double radius = 10.0) {
 		self._fontSize = fontSize;
-		self._card = BorderedCard(border, fill, radius);
+		self._panel = GUI.createPanel(fill, radius);
+		self._panel.setDarkAppearance(true);
+		self._panel.setBorder(border, 1.0);
 		self._label = GUI.createLabel(text);
 		self._label.setFont(fontSize, true);
 		self._label.setCentered(true);
-		self._card.inner().attach(self._label);
+		self._panel.attach(self._label);
 	}
 
-	public IView view() { return self._card.outer(); }
+	public IView view() { return self._panel; }
 
 	public void setBadge(string text, RGBA border, RGBA fill, bool secondary = false) {
-		self._card.setColors(border, fill);
+		self._panel.setFill(fill);
+		self._panel.setBorder(border, 1.0);
 		self._label.setText(text);
 		self._label.setSecondary(secondary);
+		self._cachedTextW = -1.0;
+		self._cachedTextH = -1.0;
 	}
 
-	public void setVisible(bool visible) { self._card.setVisible(visible); }
+	public void setVisible(bool visible) { self._panel.setVisible(visible); }
 
-	public double fittingWidth(double padX = 9.0, double minWidth = 44.0) { return Math.maxDouble(minWidth, Math.ceilDouble(self._label.fittingWidth()) + padX * 2.0); }
+	public double fittingWidth(double padX = 9.0, double minWidth = 44.0) {
+		if (self._cachedTextW < 0.0) { self._cachedTextW = Math.ceilDouble(self._label.fittingWidth()); }
+		return Math.maxDouble(minWidth, self._cachedTextW + padX * 2.0);
+	}
 
 	public void arrange(double x, double y, double width, double height) {
-		self._card.arrange(x, y, width, height);
+		self._panel.arrange(x, y, width, height);
 		double innerW = Math.maxDouble(0.0, width - 2.0);
 		double innerH = Math.maxDouble(0.0, height - 2.0);
-		double lh = Math.minDouble(innerH, Math.maxDouble(13.0, Math.ceilDouble(self._label.fittingHeight())));
+		if (self._cachedTextH < 0.0) { self._cachedTextH = Math.ceilDouble(self._label.fittingHeight()); }
+		double lh = Math.minDouble(innerH, Math.maxDouble(13.0, self._cachedTextH));
 		double ly = Math.floorDouble((innerH - lh) / 2.0);
 		self._label.arrange(0.0, ly, innerW, lh);
 	}
@@ -201,12 +221,15 @@ class ActionButtonHover implements IViewPointerHandler {
 	}
 }
 
-// Native-tracked button with dark-studio visual styling, hover/press feedback, cursor and tooltip.
+// Native-tracked button backed by a single bordered IPanel, optional SymbolRasterizer icon,
+// dark-studio hover/press feedback, pointer cursor, and tooltip.
 class ActionButton {
 	private ActionButtonStyle _style;
-	private IPanel _outer;
-	private IPanel? _inner = null;
+	private IPanel _panel;
 	private ILabel? _label = null;
+	private IImageView? _iconView = null;
+	private IImageHandle? _iconEnabled = null;
+	private IImageHandle? _iconDisabled = null;
 	private IButton _button;
 	private bool _enabled = true;
 	private bool _hovered = false;
@@ -215,36 +238,53 @@ class ActionButton {
 	private double _minWidth = 76.0;
 	private double _padX = 14.0;
 	private bool _hoverBound = false;
+	private double _cachedTextW = -1.0;
+	private double _cachedTextH = -1.0;
 
 	public ActionButton(string title, string toolTip, ActionButtonStyle style, double fontSize = 13.0, double minWidth = 76.0, double padX = 14.0) {
 		self._style = style;
 		self._fontSize = fontSize;
 		self._minWidth = minWidth;
 		self._padX = padX;
-		self._outer = GUI.createPanel(StudioColors.secondaryBorder(), 6.0);
-		self._outer.setDarkAppearance(true);
+		self._panel = GUI.createPanel(StudioColors.secondaryFill(), 6.0);
+		self._panel.setDarkAppearance(true);
 		self._button = GUI.createButton(title);
 		self._button.setBordered(false);
 		self._button.setToolTip(toolTip);
 		self._button.setCursor(VIEW_CURSOR_POINTER);
 		if (style == ACTION_BUTTON_ICON) {
 			self._button.setTitle("");
-			self._button.setSystemSymbol(title);
-			self._outer.attach(self._button);
+			if (!title.isEmpty()) { self._button.setSystemSymbol(title); }
+			self._panel.attach(self._button);
 		} else {
-			IPanel inner = GUI.createPanel(StudioColors.secondaryFill(), 5.0);
-			inner.setDarkAppearance(true);
+			self._panel.setBorder(StudioColors.secondaryBorder(), 1.0);
 			ILabel label = GUI.createLabel(title);
 			label.setFont(fontSize, style == ACTION_BUTTON_PRIMARY || style == ACTION_BUTTON_DESTRUCTIVE);
 			label.setCentered(true);
-			inner.attach(label);
+			self._panel.attach(label);
 			self._button.setTransparent(true);
-			inner.attach(self._button);
-			self._outer.attach(inner);
-			self._inner = inner;
+			self._panel.attach(self._button);
 			self._label = label;
 		}
 		self.applyVisual();
+	}
+
+	// Creates a crisp analytical-SDF vector icon button using stdlib SymbolRasterizer.
+	class ActionButton forSymbol(SymbolKind symbol, string toolTip, string accessibilityLabel = "") {
+		var btn = ActionButton("", toolTip, ACTION_BUTTON_ICON, 13.0, 28.0, 0.0);
+		btn._panel.setBorder(StudioColors.cardBorder(), 1.0);
+		btn._iconEnabled = SymbolRasterizer.rasterizeHandle(symbol, 32, StudioColors.primaryText());
+		btn._iconDisabled = SymbolRasterizer.rasterizeHandle(symbol, 32, StudioColors.muted());
+		var iv = GUI.createImageView();
+		iv.setImageHandle(btn._iconEnabled);
+		btn._iconView = iv;
+		btn._panel.detach(btn._button);
+		btn._panel.attach(iv);
+		btn._panel.attach(btn._button);
+		btn._button.setTransparent(true);
+		if (!accessibilityLabel.isEmpty()) { btn._button.setAccessibilityLabel(accessibilityLabel); }
+		btn.applyVisual();
+		return btn;
 	}
 
 	// Must be called after this button's view is attached inside a window.
@@ -254,7 +294,7 @@ class ActionButton {
 		self._button.onPointer(ActionButtonHover(self), scope);
 	}
 
-	public IView view() { return self._outer; }
+	public IView view() { return self._panel; }
 
 	public IButton button() { return self._button; }
 
@@ -262,6 +302,8 @@ class ActionButton {
 		self._button.setTitle(title);
 		ILabel? label = self._label;
 		if (label != null) { label.setText(title); }
+		self._cachedTextW = -1.0;
+		self._cachedTextH = -1.0;
 	}
 
 	public void setToolTip(string text) { self._button.setToolTip(text); }
@@ -270,6 +312,8 @@ class ActionButton {
 		self._style = style;
 		ILabel? label = self._label;
 		if (label != null) { label.setFont(self._fontSize, style == ACTION_BUTTON_PRIMARY || style == ACTION_BUTTON_DESTRUCTIVE); }
+		self._cachedTextW = -1.0;
+		self._cachedTextH = -1.0;
 		self.applyVisual();
 	}
 
@@ -283,10 +327,15 @@ class ActionButton {
 		}
 		ILabel? label = self._label;
 		if (label != null) { label.setSecondary(!enabled); }
+		IImageView? iv = self._iconView;
+		if (iv != null) {
+			IImageHandle? handle = enabled ? self._iconEnabled : self._iconDisabled;
+			if (handle != null) { iv.setImageHandle(handle); }
+		}
 		self.applyVisual();
 	}
 
-	public void setVisible(bool visible) { self._outer.setVisible(visible); }
+	public void setVisible(bool visible) { self._panel.setVisible(visible); }
 
 	public void setPointerState(bool hovered, bool pressed) {
 		if (!self._enabled) { return; }
@@ -298,53 +347,70 @@ class ActionButton {
 
 	private void applyVisual() {
 		if (self._style == ACTION_BUTTON_ICON) {
-			if (!self._enabled) { self._outer.setFill(StudioColors.card()); }
-			else if (self._pressed) { self._outer.setFill(StudioColors.iconPressed()); }
-			else if (self._hovered) { self._outer.setFill(StudioColors.iconHover()); }
-			else { self._outer.setFill(StudioColors.iconRest()); }
+			if (!self._enabled) {
+				self._panel.setFill(StudioColors.card());
+				if (self._iconView != null) { self._panel.setBorder(StudioColors.disabledBorder(), 1.0); }
+			} else if (self._pressed) {
+				self._panel.setFill(StudioColors.iconPressed());
+				if (self._iconView != null) { self._panel.setBorder(StudioColors.secondaryBorder(), 1.0); }
+			} else if (self._hovered) {
+				self._panel.setFill(StudioColors.iconHover());
+				if (self._iconView != null) { self._panel.setBorder(StudioColors.secondaryBorder(), 1.0); }
+			} else {
+				self._panel.setFill(StudioColors.iconRest());
+				if (self._iconView != null) { self._panel.setBorder(StudioColors.cardBorder(), 1.0); }
+			}
 			return;
 		}
-		IPanel? inner = self._inner;
-		if (inner == null) { return; }
 		if (!self._enabled) {
-			self._outer.setFill(StudioColors.disabledBorder());
-			inner.setFill(StudioColors.disabledFill());
+			self._panel.setBorder(StudioColors.disabledBorder(), 1.0);
+			self._panel.setFill(StudioColors.disabledFill());
 			return;
 		}
 		if (self._style == ACTION_BUTTON_PRIMARY) {
-			self._outer.setFill(StudioColors.blueBorder());
-			inner.setFill(self._pressed ? StudioColors.bluePressed() : self._hovered ? StudioColors.blueHover() : StudioColors.blue());
+			self._panel.setBorder(StudioColors.blueBorder(), 1.0);
+			self._panel.setFill(self._pressed ? StudioColors.bluePressed() : self._hovered ? StudioColors.blueHover() : StudioColors.blue());
 		} else if (self._style == ACTION_BUTTON_DESTRUCTIVE) {
-			self._outer.setFill(StudioColors.redButtonBorder());
-			inner.setFill(self._pressed ? StudioColors.redButtonPressed() : self._hovered ? StudioColors.redButtonHover() : StudioColors.redButton());
+			self._panel.setBorder(StudioColors.redButtonBorder(), 1.0);
+			self._panel.setFill(self._pressed ? StudioColors.redButtonPressed() : self._hovered ? StudioColors.redButtonHover() : StudioColors.redButton());
 		} else {
-			self._outer.setFill(StudioColors.secondaryBorder());
-			inner.setFill(self._pressed ? StudioColors.secondaryPressed() : self._hovered ? StudioColors.secondaryHover() : StudioColors.secondaryFill());
+			self._panel.setBorder(StudioColors.secondaryBorder(), 1.0);
+			self._panel.setFill(self._pressed ? StudioColors.secondaryPressed() : self._hovered ? StudioColors.secondaryHover() : StudioColors.secondaryFill());
 		}
 	}
 
 	public double fittingWidth() {
 		if (self._style == ACTION_BUTTON_ICON) { return 28.0; }
 		ILabel? label = self._label;
-		double textW = label == null ? 0.0 : Math.ceilDouble(label.fittingWidth());
+		if (label != null && self._cachedTextW < 0.0) { self._cachedTextW = Math.ceilDouble(label.fittingWidth()); }
+		double textW = label == null ? 0.0 : self._cachedTextW;
 		return Math.maxDouble(self._minWidth, textW + self._padX * 2.0);
 	}
 
 	public void arrange(double x, double y, double width, double height) {
 		double w = Math.maxDouble(20.0, width);
 		double h = Math.maxDouble(20.0, height);
-		self._outer.arrange(x, y, w, h);
+		self._panel.arrange(x, y, w, h);
 		if (self._style == ACTION_BUTTON_ICON) {
+			IImageView? iv = self._iconView;
+			if (iv != null) {
+				double innerW = Math.maxDouble(0.0, w - 2.0);
+				double innerH = Math.maxDouble(0.0, h - 2.0);
+				double iconSz = Math.minDouble(16.0, Math.minDouble(innerW - 6.0, innerH - 6.0));
+				if (iconSz < 10.0) { iconSz = 10.0; }
+				iv.arrange(Math.floorDouble((innerW - iconSz) / 2.0), Math.floorDouble((innerH - iconSz) / 2.0), iconSz, iconSz);
+				self._button.arrange(0.0, 0.0, innerW, innerH);
+				return;
+			}
 			self._button.arrange(0.0, 0.0, w, h);
 			return;
 		}
-		IPanel? inner = self._inner;
 		ILabel? label = self._label;
 		double innerW = Math.maxDouble(0.0, w - 2.0);
 		double innerH = Math.maxDouble(0.0, h - 2.0);
-		if (inner != null) { inner.arrange(1.0, 1.0, innerW, innerH); }
 		if (label != null) {
-			double lh = Math.minDouble(innerH, Math.maxDouble(15.0, Math.ceilDouble(label.fittingHeight())));
+			if (self._cachedTextH < 0.0) { self._cachedTextH = Math.ceilDouble(label.fittingHeight()); }
+			double lh = Math.minDouble(innerH, Math.maxDouble(15.0, self._cachedTextH));
 			double ly = Math.floorDouble((innerH - lh) / 2.0);
 			label.arrange(4.0, ly, Math.maxDouble(0.0, innerW - 8.0), lh);
 		}
@@ -373,6 +439,8 @@ class SegmentButton {
 	private bool _enabled = true;
 	private bool _hovered = false;
 	private bool _hoverBound = false;
+	private double _cachedTextW = -1.0;
+	private double _cachedTextH = -1.0;
 
 	public SegmentButton(string title, string toolTip) {
 		self._panel = GUI.createPanel(StudioColors.segmentTrack(), 4.5);
@@ -403,6 +471,8 @@ class SegmentButton {
 	public void setTitle(string title) {
 		self._button.setTitle(title);
 		self._label.setText(title);
+		self._cachedTextW = -1.0;
+		self._cachedTextH = -1.0;
 	}
 
 	public void setToolTip(string tip) { self._button.setToolTip(tip); }
@@ -411,6 +481,8 @@ class SegmentButton {
 		if (self._selected == selected) { return; }
 		self._selected = selected;
 		self._label.setFont(11.5, selected);
+		self._cachedTextW = -1.0;
+		self._cachedTextH = -1.0;
 		self.applyVisual();
 	}
 
@@ -436,11 +508,15 @@ class SegmentButton {
 		else { self._panel.setFill(StudioColors.segmentTrack()); }
 	}
 
-	public double fittingWidth() { return Math.maxDouble(50.0, Math.ceilDouble(self._label.fittingWidth()) + 16.0); }
+	public double fittingWidth() {
+		if (self._cachedTextW < 0.0) { self._cachedTextW = Math.ceilDouble(self._label.fittingWidth()); }
+		return Math.maxDouble(50.0, self._cachedTextW + 16.0);
+	}
 
 	public void arrange(double x, double y, double width, double height) {
 		self._panel.arrange(x, y, width, height);
-		double lh = Math.minDouble(height, Math.maxDouble(14.0, Math.ceilDouble(self._label.fittingHeight())));
+		if (self._cachedTextH < 0.0) { self._cachedTextH = Math.ceilDouble(self._label.fittingHeight()); }
+		double lh = Math.minDouble(height, Math.maxDouble(14.0, self._cachedTextH));
 		self._label.arrange(2.0, Math.floorDouble((height - lh) / 2.0), Math.maxDouble(0.0, width - 4.0), lh);
 		self._button.arrange(0.0, 0.0, width, height);
 	}
