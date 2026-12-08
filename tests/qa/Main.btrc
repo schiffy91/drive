@@ -14,6 +14,7 @@ import Library.UI.Native.UIMonkey;
 import Library.UI.Native.UIWatchdog;
 
 import ../../src/ask/AskDialog.btrc;
+import ../../src/remote/DriveApi.btrc;
 import ../../src/status/Held.btrc;
 import ../../src/status/Progress.btrc;
 import ../../src/status/StatusWindow.btrc;
@@ -277,7 +278,12 @@ class DriveQADriver {
 	@Watchdog("drive.restoreSelectedItem")
 	public void restoreSelectedItem() {
 		int beforeTotal = self.status.heldTotalCount();
+		string targetPath = self.status.selectedHeldPath();
 		if (!self.status.restoreSelectedHeld()) { throw "restoreSelectedHeld returned false"; }
+		Vector<string> argv = self.status.lastSubmittedArgv();
+		if (argv.length != 5 || argv.get(0) != "drive" || argv.get(1) != "keep-item" || argv.get(2) != "--runtime" || argv.get(4) != targetPath) {
+			throw f"restoreSelectedHeld submitted unexpected argv: {Strings.join(argv, " ")}";
+		}
 		if (self.status.heldTotalCount() != beforeTotal - 1) { throw "restoreSelectedHeld did not decrement total held count by 1"; }
 		if (self.status.isConflictDetailOpen() || !self.status.selectedHeldPath().isEmpty()) {
 			throw "restoreSelectedHeld left popover open or selection dangling";
@@ -288,7 +294,12 @@ class DriveQADriver {
 	@Watchdog("drive.approveSelectedItem")
 	public void approveSelectedItem() {
 		int beforeTotal = self.status.heldTotalCount();
+		string targetPath = self.status.selectedHeldPath();
 		if (!self.status.approveSelectedHeld()) { throw "approveSelectedHeld returned false"; }
+		Vector<string> argv = self.status.lastSubmittedArgv();
+		if (argv.length != 5 || argv.get(0) != "drive" || argv.get(1) != "allow-delete-item" || argv.get(2) != "--runtime" || argv.get(4) != targetPath) {
+			throw f"approveSelectedHeld submitted unexpected argv: {Strings.join(argv, " ")}";
+		}
 		if (self.status.heldTotalCount() != beforeTotal - 1) { throw "approveSelectedHeld did not decrement total held count by 1"; }
 		if (self.status.isConflictDetailOpen() || !self.status.selectedHeldPath().isEmpty()) {
 			throw "approveSelectedHeld left popover open or selection dangling";
@@ -646,10 +657,47 @@ int main() {
 
 		AskDialogQA.verify();
 
-		// Restore watchdog before writing JSON artifact (FileSystem.writeText).
+		// Restore watchdog before OAuth loopback bind & JSON artifact writing.
 		wdProbe.restore();
 		UIWatchdog.setBudgetMillis(0.0, false);
 		UIWatchdog.setFailOnBlocking(false);
+
+		// 3. Verify interactive OAuth Sign-In URL banner + cancellation, monotonic refresh generations,
+		//    and bounded _contextScope registration cleanup.
+		var signInProg = DriveProgress();
+		signInProg.running = true;
+		signInProg.online = false;
+		signInProg.signInRefused = true;
+		status.applyState(signInProg, "", [], false);
+		var oauthClient = DriveCredentials();
+		oauthClient.clientId = "qa-oauth-client";
+		oauthClient.clientSecret = "qa-oauth-secret";
+		if (!status.beginInteractiveSignIn(oauthClient, scratch.path + "/qa-creds.json", "https://oauth2.googleapis.com/token", false, 18588, 2, false)) {
+			throw "StatusWindow.beginInteractiveSignIn failed";
+		}
+		if (!status.isAuthInProgress() || !status.authUrl().startsWith("https://accounts.google.com/o/oauth2/v2/auth?") || !status.authUrl().contains("client_id=qa-oauth-client")) {
+			throw f"StatusWindow OAuth banner did not publish real Google OAuth URL: {status.authUrl()}";
+		}
+		if (status.authStatusMessage().isEmpty()) { throw "StatusWindow OAuth banner missing status message"; }
+		status.cancelInteractiveSignIn();
+		if (status.isAuthInProgress() || !status.authUrl().isEmpty()) { throw "StatusWindow.cancelInteractiveSignIn did not clear auth state"; }
+		if (status.shouldApplyRefreshGeneration(0ULL)) { throw "Generation 0 must never be accepted"; }
+		if (status.contextScopePendingCount() > 1) { throw f"Unexpected leaked context menu scope entries: {status.contextScopePendingCount()}"; }
+		var liveScope = CallbackScope();
+		var liveStatus = StatusWindow(runtimeDir, mountDir, liveScope, true, false);
+		try {
+			liveStatus.triggerImmediateRefresh();
+			unsigned long long gen1 = liveStatus.latestRefreshGeneration();
+			liveStatus.triggerImmediateRefresh();
+			unsigned long long gen2 = liveStatus.latestRefreshGeneration();
+			if (gen1 == 0ULL || gen2 <= gen1 || liveStatus.shouldApplyRefreshGeneration(gen1) || !liveStatus.shouldApplyRefreshGeneration(gen2)) {
+				throw f"Refresh generations must be strictly monotonic and reject stale tokens (gen1={gen1}, gen2={gen2})";
+			}
+		} finally {
+			liveStatus.close();
+			if (liveStatus.window().isOpen()) { liveStatus.window().close(); }
+			liveScope.cancel();
+		}
 
 		report.writeJson("build/qa-report.json");
 		Console.log(report.summary());

@@ -18,17 +18,34 @@ class DriveFile {  // one entry of the Drive, as the API describes it
 
     class string folderType() { return "application/vnd.google-apps.folder"; }
 
+    // Strict allowlist for Drive file/folder IDs: [A-Za-z0-9_-]{1,256}.
+    class bool isValidId(string id) {
+        if (id == null || id.isEmpty() || id.length > 256) { return false; }
+        for (int i = 0; i < id.length; i++) {
+            char c = id.charAt(i);
+            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
     public bool isFolder() { return self.mimeType == DriveFile.folderType(); }
 
     public bool isDocument() { return !self.isFolder() && self.mimeType.startsWith("application/vnd.google-apps."); }  // Docs, Sheets: no bytes to fetch
 
     class DriveFile? parse(JSONValue value) {
         if (!value.isObject() || !value.get("id").isString()) { return null; }
+        string id = value.get("id").asString();
+        if (!DriveFile.isValidId(id)) { return null; }
         DriveFile file = DriveFile();
-        file.id = value.get("id").asString();
+        file.id = id;
         file.name = value.get("name").asString();
         JSONValue parents = value.get("parents");
-        if (parents.isArray() && parents.length > 0) { file.parent = parents.at(0).asString(); }
+        if (parents.isArray() && parents.length > 0) {
+            string parentId = parents.at(0).asString();
+            if (!parentId.isEmpty() && !DriveFile.isValidId(parentId)) { return null; }
+            file.parent = parentId;
+        }
         file.mimeType = value.get("mimeType").asString();
         file.size = value.get("size").asString().toLong();
         long long modified = Timestamp.parse(value.get("modifiedTime").asString());
@@ -65,4 +82,5 @@ class DrivePatch {  // what a metadata update changes
     public string removeParent = "";
     public long long modified = -1LL;
     public bool trash = false;
+    public bool untrash = false;
 }

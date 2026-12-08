@@ -1,1 +1,1 @@
-{"manifest-hash":"0184b097c4face216b8dd38ccf3557a6771c5e480b7eabf8606b14173ad02fd1","packages":[{"dependencies":{},"manifest-hash":"849374282adc7dc6c89ce77b22d2928e3c20f5dba62ab2f249666c0a71e215ad","name":"nixos_drive","source":{"path":"."}}],"root":"nixos_drive","schema":3}
+{"manifest-hash":"cd1153c20aed26eb33e0ea549d321c22b50d472b4997ae5e7b3524a6dd7b36d2","packages":[{"dependencies":{},"manifest-hash":"ff5db76f0f0dd6acba54fb96a8fbac047abb9f1be45a5a90a0f2d4cd0d0e800b","name":"nixos_drive","source":{"path":"."}}],"root":"nixos_drive","schema":3}

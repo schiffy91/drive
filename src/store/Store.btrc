@@ -7,6 +7,17 @@ import ./Format.btrc;
 import ./StoreFile.btrc;
 import ./Volumes.btrc;
 
+// One timestamped entry in the persisted rolling 24-hour remote deletion ledger.
+class DeletionLedgerEntry {
+    public long long timestamp;
+    public int count;
+
+    public DeletionLedgerEntry(long long timestamp, int count) {
+        self.timestamp = timestamp;
+        self.count = count;
+    }
+}
+
 // The local copy of the Drive: a real tree of folders and files, each carrying
 // what the client knows about it. Files that are not downloaded are the right
 // size and hold no data. `ids/` names every file by its Drive id as well.
@@ -19,6 +30,7 @@ class Store {
     public int changed = 0;
     public int removed = 0;
     public int skipped = 0;  // not in My Drive's tree
+    public int recoveredSettling = 0;  // stranded .settling-* files reconciled or cleaned on startup
 
     public Store(string root) {
         self.root = root;
@@ -46,10 +58,7 @@ class Store {
 
     public bool setPosition(string position) {
         self.secure();
-        string staged = self.temporary("position");
-        if (Path.writeAll(staged, position + "\n") && StorePaths.rename(staged, self.root + "/position")) { return true; }
-        StorePaths.remove(staged);
-        return false;
+        return StorePaths.writeAtomic(self.root + "/position", position + "\n", 0o600);
     }
 
     // Whether the store's disk has room to record a new feed position before a page of changes is applied.
@@ -60,20 +69,54 @@ class Store {
         return ok;
     }
 
-    // How many deletions of the batch now being read the change feed has given so far. It is kept beside the
-    // position: an engine that starts again in the middle of a batch goes on counting, it does not start over.
+    // Legacy streak count (kept for backward compatibility on upgrade; migrated into rolling 24h ledger).
     public int streak() { return FileSystem.readText(self.root + "/streak").trim().toInt(); }
 
     public void setStreak(int count) {
-        string staged = self.temporary("streak");
-        if (count <= 0) { StorePaths.remove(self.root + "/streak"); }
-        else if (!Path.writeAll(staged, f"{count}\n") || !StorePaths.rename(staged, self.root + "/streak")) { StorePaths.remove(staged); }
+        if (count <= 0) { StorePaths.removeDurable(self.root + "/streak"); }
+        else { StorePaths.writeAtomic(self.root + "/streak", f"{count}\n", 0o600); }
+    }
+
+    // Load persisted rolling 24-hour remote deletion ledger (migrating legacy `streak` if present).
+    public Vector<DeletionLedgerEntry> loadRemoteDeletions() {
+        Vector<DeletionLedgerEntry> entries = [];
+        string path = self.root + "/remote-deletions";
+        if (FileSystem.exists(path)) {
+            for line in Strings.split(FileSystem.readText(path), "\n") {
+                string trimmed = line.trim();
+                if (trimmed.isEmpty()) { continue; }
+                Vector<string> parts = Strings.split(trimmed, " ");
+                long long ts = parts.get(0).toLong();
+                int count = parts.length >= 2 ? parts.get(1).toInt() : 1;
+                if (ts > 0LL && count > 0) { entries.push(DeletionLedgerEntry(ts, count)); }
+            }
+        } else {
+            int legacy = self.streak();
+            if (legacy > 0) {
+                entries.push(DeletionLedgerEntry(StorePaths.nowSeconds(), legacy));
+                self.saveRemoteDeletions(entries);
+                self.setStreak(0);
+            }
+        }
+        return entries;
+    }
+
+    public bool saveRemoteDeletions(Vector<DeletionLedgerEntry> entries) {
+        string path = self.root + "/remote-deletions";
+        if (entries.length == 0) { return StorePaths.removeDurable(path); }
+        Vector<string> lines = [];
+        for entry in entries {
+            if (entry.timestamp > 0LL && entry.count > 0) { lines.push(f"{entry.timestamp} {entry.count}"); }
+        }
+        if (lines.length == 0) { return StorePaths.removeDurable(path); }
+        return StorePaths.writeAtomic(path, Strings.join(lines, "\n") + "\n", 0o600);
     }
 
     private string linkIn(string home, string id) { return Volumes.idLink(home, id); }
 
     // A file's id name: in the store of the volume the file is on.
     private string linkPath(string id) {
+        if (!DriveFile.isValidId(id)) { return ""; }
         for (int index = 0; index < self.volumes.locations.length; index++) {
             string link = self.linkIn(self.volumes.locations.get(index), id);
             if (self.attached.get(index) && FileSystem.exists(link)) { return link; }
@@ -133,7 +176,10 @@ class Store {
 
     // Where a path in the tree really is. A folder whose volume is not here answers with what the main tree
     // holds of it: the names and facts from before it was placed, which is what a check against the Drive needs.
-    public string real(string path) { return self.unavailable(path) ? (path.isEmpty() ? self.tree() : f"{self.tree()}/{path}") : self.volumes.real(path); }
+    public string real(string path) {
+        if (!Volumes.isValidRelativePath(path, true)) { throw f"Invalid sync path: {path}"; }
+        return self.unavailable(path) ? (path.isEmpty() ? self.tree() : f"{self.tree()}/{path}") : self.volumes.real(path);
+    }
 
     public string logical(string real) { return self.volumes.logical(real); }
 
@@ -185,7 +231,8 @@ class Store {
 
     // Stop knowing a file by its Drive id; the file itself stays where it is.
     public void unlink(string id) {
-        if (StorePaths.remove(self.linkPath(id))) { self.files--; }
+        string link = self.linkPath(id);
+        if (!link.isEmpty() && StorePaths.remove(link)) { self.files--; }
     }
 
     // A folder that was moved to the trash: it and everything in it leave the index.
@@ -200,7 +247,11 @@ class Store {
 
     public void relocated(string id, string from, string to) { self.moved(from, to); }  // a folder's new place, and that of the folders below it
 
-    public bool knows(string id) { return self.folders.has(id) || FileSystem.exists(self.linkPath(id)); }
+    public bool knows(string id) {
+        if (!DriveFile.isValidId(id)) { return false; }
+        string link = self.linkPath(id);
+        return self.folders.has(id) || (!link.isEmpty() && FileSystem.exists(link));
+    }
 
     public string folderPath(string id) { return self.folders.getOrDefault(id, ""); }
 
@@ -226,7 +277,10 @@ class Store {
         return result;
     }
 
-    public StoreFile? file(string id, bool write = false) { return StoreFile.open(self.linkPath(id), write); }
+    public StoreFile? file(string id, bool write = false) {
+        string link = self.linkPath(id);
+        return link.isEmpty() ? null : StoreFile.open(link, write);
+    }
 
     // Where a file is in the tree, from what it carries; empty when unknown.
     public string filePath(string id) {
@@ -237,12 +291,50 @@ class Store {
         return parent.isEmpty() || name.isEmpty() ? "" : f"{parent}/{name}";
     }
 
-    // A Drive name as a file name here: Drive allows names a folder cannot hold.
+    // Truncate a UTF-8 string to at most `maxBytes` bytes without ever splitting a multi-byte UTF-8 codepoint.
+    class string truncateUtf8(string text, int maxBytes) {
+        if (text == null || maxBytes <= 0) { return ""; }
+        if (text.length <= maxBytes && UTF8.valid(text, text.length)) { return text; }
+        Bytes out = Bytes();
+        int offset = 0;
+        while (offset < text.length) {
+            int width = UTF8.width(text, text.length, offset);
+            if (width <= 0) {
+                if (out.length + 1 > maxBytes) { break; }
+                out.append((int)'_');
+                offset++;
+                continue;
+            }
+            if (out.length + width > maxBytes) { break; }
+            for (int k = 0; k < width; k++) { out.append((int)(unsigned char)text.charAt(offset + k)); }
+            offset += width;
+        }
+        return out.toString();
+    }
+
+    // A Drive name as a file name here: normalized to Unicode NFC, safe for POSIX/APFS,
+    // and truncated strictly at UTF-8 codepoint boundaries (<= 240 bytes).
     class string localName(string name) {
-        string local = name.replace("/", "∕");
+        string nfc = StorePaths.normalizeNfc(name);
+        string local = nfc.replace("/", "∕");
+        // Strip any embedded NUL bytes.
+        Bytes raw = Bytes.fromString(local);
+        bool hasNul = false;
+        for (int i = 0; i < raw.length; i++) {
+            if (raw.get(i) == 0) { hasNul = true; break; }
+        }
+        if (hasNul) {
+            Bytes clean = Bytes();
+            for (int i = 0; i < raw.length; i++) {
+                if (raw.get(i) != 0) { clean.append(raw.get(i)); }
+            }
+            local = clean.toStringLossy();
+        }
         if (local.isEmpty()) { local = "_"; }
         if (local == "." || local == "..") { local = "_" + local; }
-        while (local.length > 240) { local = local.substring(0, local.length - 1); }
+        if (local.startsWith(".settling-")) { local = "_" + local; }
+        local = Store.truncateUtf8(local, 240);
+        if (local.isEmpty()) { local = "_"; }
         return local;
     }
 
@@ -310,16 +402,17 @@ class Store {
         Map<string, bool> taken = {};
         for name in names {
             string child = f"{folder}/{name}";
+            string nameNfc = StorePaths.normalizeNfc(name);
             string id = "";
             string wanted = "";
             if (!FileSystem.isSymlink(child)) {
                 StoreFile? held = StoreFile.open(child);
-                if (held != null && held.attribute("local") == name) {
+                if (held != null && StorePaths.normalizeNfc(held.attribute("local")) == nameNfc) {
                     id = held.attribute("id");
-                    wanted = Store.localName(held.attribute("name")) + (held.attribute("revision").startsWith("v") && name.endsWith(".gdoc") ? ".gdoc" : "");
+                    wanted = Store.localName(held.attribute("name")) + (held.attribute("revision").startsWith("v") && nameNfc.endsWith(".gdoc") ? ".gdoc" : "");
                 }
             }
-            if (id.isEmpty()) { taken.put(name, true); }  // not the Drive's yet, or being renamed here: the name is its own
+            if (id.isEmpty()) { taken.put(nameNfc, true); }  // not the Drive's yet, or being renamed here: the name is its own
             else { known.push(f"{wanted}/{id}/{name}"); }
         }
         known.sort();
@@ -329,9 +422,10 @@ class Store {
         for entry in known {
             Vector<string> parts = Strings.split(entry, "/");
             string wanted = parts.get(0);
+            string curNfc = StorePaths.normalizeNfc(parts.get(2));
             if (wanted != previous && !taken.has(wanted)) {
                 taken.put(wanted, true);
-                if (parts.get(2) != wanted) { moving.push(f"{parts.get(1)}/{parts.get(2)}/{wanted}"); }
+                if (curNfc != wanted) { moving.push(f"{parts.get(1)}/{parts.get(2)}/{wanted}"); }
             } else {
                 others.push(entry);
             }
@@ -343,8 +437,9 @@ class Store {
             while (taken.has(self.numbered(parts.get(0), number))) { number++; }
             string local = self.numbered(parts.get(0), number);
             taken.put(local, true);
-            if (parts.get(2) != local) { moving.push(f"{parts.get(1)}/{parts.get(2)}/{local}"); }
+            if (StorePaths.normalizeNfc(parts.get(2)) != local) { moving.push(f"{parts.get(1)}/{parts.get(2)}/{local}"); }
         }
+        if (moving.length == 0) { return; }
         for move in moving {  // out of each other's way first
             Vector<string> parts = Strings.split(move, "/");
             if (!self.rename(f"{folder}/{parts.get(1)}", f"{folder}/.settling-{parts.get(0)}")) { throw f"Cannot rename {parts.get(1)} in {folder}"; }
@@ -353,8 +448,76 @@ class Store {
             Vector<string> parts = Strings.split(move, "/");
             if (!self.rename(f"{folder}/.settling-{parts.get(0)}", f"{folder}/{parts.get(2)}")) { throw f"Cannot name {parts.get(2)} in {folder}"; }
             StoreFile? held = StoreFile.open(f"{folder}/{parts.get(2)}");
-            if (held != null) { held.setAttribute("local", parts.get(2)); }
+            if (held != null) { held.setAttribute("local", StorePaths.normalizeNfc(parts.get(2))); }
         }
+        StorePaths.syncDir(folder);
+    }
+
+    // Reconcile or remove `.settling-*` temp entries left behind by a crash mid-settle().
+    // Tracked Drive entries (carrying `user.drive.id` and `user.drive.name`) are moved back to a clean name
+    // and re-settled; untracked garbage `.settling-*` files are deleted so they are never uploaded.
+    public int recoverSettlingIn(string folder) {
+        int fixed = 0;
+        Vector<string> stranded = [];
+        for entry in StorePaths.kinds(folder, false) {
+            string name = entry.substring(1, entry.length - 1);
+            if (name.startsWith(".settling-")) { stranded.push(name); }
+        }
+        if (stranded.length == 0) { return 0; }
+        bool needSettle = false;
+        for name in stranded {
+            string child = f"{folder}/{name}";
+            if (FileSystem.isSymlink(child)) {
+                StorePaths.remove(child);
+                fixed++;
+                continue;
+            }
+            StoreFile? held = StoreFile.open(child);
+            if (held == null) {
+                if (FileSystem.isDir(child)) { FileSystem.removeRecursive(child); }
+                else { StorePaths.remove(child); }
+                fixed++;
+                continue;
+            }
+            string id = held.attribute("id");
+            string driveName = held.attribute("name");
+            string prevLocal = held.attribute("local");
+            string rev = held.attribute("revision");
+            bool isDir = FileSystem.isDir(child);
+            if (!DriveFile.isValidId(id) || driveName.isEmpty()) {
+                held.close();
+                if (isDir) { FileSystem.removeRecursive(child); }
+                else { StorePaths.remove(child); }
+                fixed++;
+                continue;
+            }
+            string wanted = Store.localName(driveName) + (rev.startsWith("v") && prevLocal.endsWith(".gdoc") ? ".gdoc" : "");
+            string target = self.availableName(folder, wanted);
+            string targetPath = f"{folder}/{target}";
+            held.close();
+            if (StorePaths.rename(child, targetPath)) {
+                StoreFile? recovered = StoreFile.open(targetPath);
+                if (recovered != null) {
+                    recovered.setAttribute("local", StorePaths.normalizeNfc(target));
+                    recovered.close();
+                }
+                if (isDir) {
+                    self.folders.put(id, targetPath);
+                } else {
+                    string link = self.linkIn(self.volumes.home(targetPath), id);
+                    if (!FileSystem.exists(link)) {
+                        FileSystem.mkdirp(PathTools.dirname(link));
+                        StorePaths.link(targetPath, link);
+                    }
+                }
+                if (target != wanted) { needSettle = true; }
+                fixed++;
+            }
+        }
+        if (needSettle) { self.settle(folder); }
+        StorePaths.syncDir(folder);
+        self.recoveredSettling += fixed;
+        return fixed;
     }
 
     private string documentLink(DriveFile file) {
@@ -368,8 +531,8 @@ class Store {
     private void describe(StoreFile held, DriveFile file, string local) {
         held.setAttribute("id", file.id);
         held.setAttribute("parent", file.parent);
-        held.setAttribute("name", file.name);
-        held.setAttribute("local", local);
+        held.setAttribute("name", StorePaths.normalizeNfc(file.name));
+        held.setAttribute("local", StorePaths.normalizeNfc(local));
         held.setAttribute("version", f"{file.version}");
         if (!file.isFolder()) { held.setAttribute("revision", file.isDocument() ? f"v{file.version}" : file.revision); }
         if (!file.sha256.isEmpty()) { held.setAttribute("sha256", file.sha256); }
@@ -445,6 +608,7 @@ class Store {
 
     // Take an entry out of the tree into the trash, where it stays for a while.
     public bool discard(string id) {
+        if (!DriveFile.isValidId(id)) { return false; }
         string path = self.folders.has(id) ? self.folderPath(id) : self.filePath(id);
         if (path.isEmpty() || path == self.tree()) { return false; }
         if (self.standing(path) != path) {  // a folder kept elsewhere: its stand-in goes, what is on the volume stays
@@ -520,7 +684,8 @@ class Store {
         if (opened == null) { return; }
         StoreFile held = opened;
         bool touched = false;
-        if (held.attribute("parent") != file.parent || held.attribute("name") != file.name) {
+        string targetNameNfc = StorePaths.normalizeNfc(file.name);
+        if (held.attribute("parent") != file.parent || StorePaths.normalizeNfc(held.attribute("name")) != targetNameNfc) {
             string target = self.folderPath(file.parent);
             if (target.isEmpty()) {  // moved out of the tree
                 held.close();
@@ -529,17 +694,17 @@ class Store {
             }
             StoreFile? there = StoreFile.open(path);
             held.setAttribute("parent", file.parent);
-            held.setAttribute("name", file.name);
+            held.setAttribute("name", targetNameNfc);
             if (there != null && there.attribute("id") == file.id) {  // otherwise it was moved here too, and that move is still to be sent
                 string local = self.availableName(target, Store.localName(file.name) + (file.isDocument() ? ".gdoc" : ""));
                 if (!self.rename(path, f"{target}/{local}")) { throw f"Cannot move {path}"; }
-                held.setAttribute("local", local);
+                held.setAttribute("local", StorePaths.normalizeNfc(local));
                 if (folder && currentPath != path) {  // keep the placed volume's own root attributes in sync with its stand-in
                     StoreFile? shown = StoreFile.open(currentPath);
                     if (shown != null) {
                         shown.setAttribute("parent", file.parent);
-                        shown.setAttribute("name", file.name);
-                        shown.setAttribute("local", local);
+                        shown.setAttribute("name", targetNameNfc);
+                        shown.setAttribute("local", StorePaths.normalizeNfc(local));
                         shown.setAttribute("version", f"{file.version}");
                     }
                 }
@@ -572,10 +737,6 @@ class Store {
     }
 
     // Find the folders already in the tree, after a restart.
-    // The folders' entries are read from disk by eight walkers at once before the one walk below, which then
-    // finds them in memory. After a boot, or when other work has pushed the tree out of memory, one reader
-    // waits for the disk once for each of 35,000 folders (4.5 s on the desktop); the disk serves eight as
-    // readily as one. With the tree in memory it costs a tenth of a second. Its failing changes nothing.
     private void readAhead() {
         string walk = "cd \"$1\" 2>/dev/null && { find tree -mindepth 4 -maxdepth 4 -type d -print0; find ids -mindepth 1 -maxdepth 1 -type d -print0; } 2>/dev/null | xargs -0 -r -P 8 -n 8 find > /dev/null 2>&1";  // four levels down the work is in a few hundred parts, none of them most of the tree
         ChildProcess.run("sh", ["-c", walk, "sh", self.root], timeoutMilliseconds=30000);
@@ -585,6 +746,7 @@ class Store {
         self.readAhead();
         self.volumes.loadFollowed();
         self.folders.clear();
+        self.recoveredSettling = 0;
         StoreFile? top = StoreFile.open(self.tree());
         string id = top == null ? "" : top.attribute("id");
         if (id.isEmpty()) { return; }
@@ -694,8 +856,6 @@ class Store {
         if (there.attribute("state") != "cloud") { return "here"; }
         StoreFile? given = StoreFile.open(source);
         if (given == null) { return "unreadable"; }
-        // "time" in place of a checksum: the same size and the same modification time, to the second, is taken as the
-        // same file. That is what a sync that compares sizes and times has already been trusting.
         bool same = !sha256.isEmpty() && sha256 == there.attribute("sha256");
         if (sha256 == "time") { same = given.modified() / 1000LL == there.modified() / 1000LL; }
         if (given.size() != there.size() || !same) { return "different"; }
@@ -873,8 +1033,6 @@ class Store {
     }
 
     // Remove entries that have sat in trash/ longer than `days`, on the main store and every attached volume.
-    // Entries still held by the delete brake (or waiting to be trashed on the Drive) are never removed.
-    // Age is counted from when the entry was trashed, never from the file's own modification time.
     public int emptyTrash(int days, Map<string, bool> preserved) {
         if (days <= 0) { return 0; }
         long long now = StorePaths.nowSeconds();
@@ -917,6 +1075,7 @@ class Store {
     }
 
     public string trashed(string id) {
+        if (!DriveFile.isValidId(id)) { return ""; }
         for location in self.volumes.locations {
             if (FileSystem.exists(f"{location}/trash/{id}")) { return f"{location}/trash/{id}"; }
         }
@@ -926,7 +1085,9 @@ class Store {
     public string journal(string name) { return f"{self.root}/dirty/{name}"; }
 
     private void scanBelow(string path) {
-        for entry in StorePaths.kinds(path, true) {  // the folders alone, said by the listing: nothing is made or asked for each of the files
+        // First reconcile/clean any stranded `.settling-*` temp files left by a prior crash.
+        self.recoverSettlingIn(path);
+        for entry in StorePaths.kinds(path, true) {
             string child = f"{path}/{entry.substring(1, entry.length - 1)}";
             int placed = self.volumes.holding(self.logical(child));
             if (placed >= 0 && child == self.volumes.stand(placed)) { continue; }  // a stand-in: its folder is found on its volume

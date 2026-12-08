@@ -24,6 +24,7 @@
       checks = each (system: {
         unit-planner = test system ./tests/planner;
         unit-remote = test system ./tests/remote;
+        unit-security = test system ./tests/security;
       } // builtins.listToAttrs (map (name: { name = "vm-${name}"; value = test system (./tests + "/${name}"); })
         [ "store" "door" "readers" "writes" "convergence" "pinning" "placement" "crashes" "held" "held-placed" "refusals" "dialog" "tray" "module" "mutations" ]));
 

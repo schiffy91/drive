@@ -2,10 +2,11 @@ import Library.Interop.Callback;
 import Library.System.Platform;
 import Library.UI.Native;
 
+import ./Progress.btrc;
 import ./StatusWindow.btrc;
 
 int main() {
-	string runtime = Environment.get("DRIVE_RUNTIME", Environment.get("XDG_RUNTIME_DIR", "/run") + "/drive");
+	string runtime = DrivePlatform.defaultRuntimeDir();
 	string mount = Environment.get("DRIVE_MOUNT", Environment.get("HOME", "") + "/Drive");
 	GUI.initialize();
 	var actions = CallbackScope();

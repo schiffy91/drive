@@ -35,11 +35,20 @@ class StoreFile {
         return descriptor;
     }
 
-    public Bytes read(long long offset, int size) {
+    // Read up to `size` bytes at `offset`. Returns null on I/O error (check StorePaths.lastErrno());
+    // returns empty Bytes() on genuine EOF.
+    public Bytes? tryRead(long long offset, int size) {
         DriveBufferHandle? buffer = driveReadAtBytes(self.descriptor, size, offset);
-        if (buffer == null) { return Bytes(); }
+        if (buffer == null) { return null; }
         Bytes? out = driveBufferBytes(buffer);
         return out == null ? Bytes() : out;
+    }
+
+    // Read up to `size` bytes at `offset`, throwing on I/O error rather than masking it as EOF.
+    public Bytes read(long long offset, int size) {
+        Bytes? data = self.tryRead(offset, size);
+        if (data == null) { throw f"Read failed at offset {offset} (errno {StorePaths.lastErrno()})"; }
+        return data;
     }
 
     public void close() {
@@ -140,11 +149,45 @@ class StoreFile {
 class StorePaths {  // the calls on paths the store needs
     class bool append(string path, string line) { return driveAppend(path, line + "\n") == 0; }
 
-    class Bytes contents(string path) {  // a small file that does not say how long it is
+    // Atomic durable write (temp file with explicit mode, F_FULLFSYNC/fsync, rename, parent-dir fsync).
+    class bool writeAtomic(string path, string content, int mode = 0o600) { return driveWriteAtomicDurable(path, content, mode) == 0; }
+
+    class bool syncDir(string dirPath) { return driveSyncDir(dirPath) == 0; }
+
+    class bool removeDurable(string path) { return driveRemoveDurable(path) == 0; }
+
+    // Read a file to full EOF; returns null on open/read error instead of masking failure as EOF.
+    class Bytes? tryContents(string path) {
         DriveBufferHandle? buffer = driveReadAllBytes(path);
+        if (buffer == null) { return null; }
+        Bytes? out = driveBufferBytes(buffer);
+        return out == null ? Bytes() : out;
+    }
+
+    class Bytes contents(string path) {  // a file whose size may not be known ahead of time
+        Bytes? data = StorePaths.tryContents(path);
+        return data == null ? Bytes() : data;
+    }
+
+    class string processPath(int pid) {
+        DriveTextHandle? text = driveProcessPath(pid);
+        if (text == null) { return ""; }
+        string? out = driveTextValue(text);
+        return out == null ? "" : out;
+    }
+
+    class Bytes processArguments(int pid) {
+        DriveBufferHandle? buffer = driveProcessArguments(pid);
         if (buffer == null) { return Bytes(); }
         Bytes? out = driveBufferBytes(buffer);
         return out == null ? Bytes() : out;
+    }
+
+    class string normalizeNfc(string text) {
+        DriveTextHandle? normalized = driveNormalizeNfc(text);
+        if (normalized == null) { return text; }
+        string? out = driveTextValue(normalized);
+        return out == null ? text : out;
     }
 
     // A directory's entries, each with its kind as the first character of its name: d a folder, l a link,

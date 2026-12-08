@@ -37,7 +37,7 @@ let
     programs.drive-status = "status/Window.btrc";
   } // window // {
     wrapperArgs = window.wrapperArgs ++ [
-      "--prefix" "PATH" ":" (pkgs.lib.makeBinPath [ drive pkgs.util-linux pkgs.gnugrep pkgs.xdg-utils ])  # its buttons run `drive`, and open the folder
+      "--prefix" "PATH" ":" (pkgs.lib.makeBinPath [ drive pkgs.curl pkgs.util-linux pkgs.gnugrep pkgs.xdg-utils ])  # its buttons run `drive`, OAuth uses curl, and reveal opens folders
     ];
   });
   statusEntry = pkgs.makeDesktopItem {  # not a launcher: it gives the window its name and the Drive's mark

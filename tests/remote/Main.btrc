@@ -1,3 +1,4 @@
+import Library.Core.Time.DateTime;
 import Library.System.CLI;
 import Library.Crypto.Hash;
 import Library.Media.Image.PNG;
@@ -27,6 +28,7 @@ class RemoteContract {
         self.scratch = scratch;
         self.recorded = recorded;
         self.transport = Transport(scratch + "/transport");
+        self.transport.allowLocalHttp = true;
         self.api = self.client("refresh-ok");
     }
 
@@ -362,15 +364,90 @@ class RemoteContract {
         Check.that(!self.control("log").contains("bytes="), "fetching a thumbnail never fetches file content");
     }
 
+    private void securityHardening() {
+        // 1. Scratch dir is 0700 and production Transport strictly refuses HTTP and non-HTTPS schemes.
+        Check.that(FileSystem.stat(self.scratch + "/transport").permissions() == 0o700, "transport scratch directory is locked to 0700");
+        Transport strict = Transport(self.scratch + "/strict-transport");
+        Check.that(FileSystem.stat(self.scratch + "/strict-transport").permissions() == 0o700, "strict transport scratch directory is locked to 0700");
+        Check.that(!strict.isUrlAllowed(self.base + "/drive/v3/files/root"), "production Transport rejects http://127.0.0.1 by default");
+        Check.that(!strict.isUrlAllowed("http://example.com/drive"), "production Transport rejects remote http://");
+        Check.that(!strict.isUrlAllowed("file:///etc/passwd"), "production Transport rejects file://");
+        Check.that(strict.isUrlAllowed("https://www.googleapis.com/drive/v3/files/root"), "production Transport allows https://");
+        TransportResponse refusedHttp = strict.send("GET", self.base + "/drive/v3/files/root", []);
+        Check.that(!refusedHttp.answered() && refusedHttp.error.contains("non-HTTPS"), f"strict Transport refuses HTTP before invoking curl: {refusedHttp.error}");
+        TransportFlight refusedFlight = strict.beginDownload(self.base + "/drive/v3/files/root", [], self.scratch + "/never-written");
+        TransportResponse refusedDownload = strict.landedDownload(refusedFlight);
+        Check.that(!refusedDownload.answered() && refusedDownload.error.contains("non-HTTPS"), "strict Transport refuses HTTP downloads");
+        Check.that(!FileSystem.exists(self.scratch + "/never-written"), "refused download creates no output file");
+
+        // 2. DriveFile.isValidId allowlist rejects traversal, slashes, whitespace, empty, and >256-char IDs.
+        Check.that(DriveFile.isValidId("root") && DriveFile.isValidId("1aB_-99"), "valid Drive IDs pass allowlist");
+        Check.that(!DriveFile.isValidId("") && !DriveFile.isValidId("../etc") && !DriveFile.isValidId("a/b") && !DriveFile.isValidId("bad id") && !DriveFile.isValidId("a.b"), "unsafe Drive IDs are rejected");
+        string tooLong = "";
+        for (int i = 0; i < 257; i++) { tooLong = tooLong + "a"; }
+        Check.that(!DriveFile.isValidId(tooLong), "Drive IDs longer than 256 characters are rejected");
+        self.control("log?clear=1");
+        Check.that(self.api.file("../etc/passwd") == null && self.refused(self.api, DRIVE_INVALID, false), "DriveApi refuses invalid file id locally");
+        Check.that(self.control("log").trim().isEmpty(), "rejected invalid file id sends zero HTTP requests");
+
+        // 3. Non-JSON 502 and captive-portal HTML responses never crash or falsely revoke OAuth credentials.
+        DriveApi once = self.client("refresh-ok");
+        once.attempts = 1;
+        Check.that(once.rootId() != null, "fresh client acquires access token before HTML fault tests");
+        long long nowUnix = DateTime.nowUtc().toUnix();
+        long long expUnix = once.accessExpiresUnixSeconds();
+        Check.that(expUnix >= nowUnix + 3400LL && expUnix <= nowUnix + 3700LL, f"OAuth token expiry uses wall-clock Unix epoch ({expUnix} vs now {nowUnix})");
+
+        self.control("raw?count=1&status=502&target=api", "<html><body><h1>502 Bad Gateway</h1></body></html>");
+        Check.that(once.rootId() == null && self.refused(once, DRIVE_SERVER, true), "502 HTML on API endpoint is classified as transient server error without JSON parse crash");
+
+        self.control("raw?count=1&status=200&target=api", "<html><body>Captive Portal Wi-Fi Sign In</body></html>");
+        Check.that(once.rootId() == null && self.refused(once, DRIVE_NETWORK, true), "200 captive-portal HTML on API endpoint is classified as transient network error without crash");
+
+        self.control("expire");
+        once.setAccessExpiresUnixSeconds(0LL);
+        self.control("raw?count=1&status=502&target=token", "<html><body>502 Bad Gateway</body></html>");
+        Check.that(once.rootId() == null && self.refused(once, DRIVE_SERVER, true), "502 HTML on token endpoint does NOT falsely revoke sign-in");
+
+        self.control("raw?count=1&status=200&target=token", "<html><body>Captive Portal</body></html>");
+        Check.that(once.rootId() == null && self.refused(once, DRIVE_NETWORK, true), "200 captive-portal HTML on token endpoint is transient network error and does not crash");
+
+        // 4. Token directory is locked to 0700 and credentials file to 0600.
+        string tokenDir = self.scratch + "/secure-tokens/nested";
+        string tokenPath = tokenDir + "/credentials.json";
+        DriveCredentials creds = DriveCredentials();
+        creds.clientId = "cid";
+        creds.clientSecret = "csec";
+        creds.refreshToken = "refresh-ok";
+        Login.save(creds, tokenPath);
+        Check.that(FileSystem.stat(tokenDir).permissions() == 0o700, "token directory is locked to 0700");
+        Check.that(FileSystem.stat(tokenPath).permissions() == 0o600, "token file is locked to 0600");
+
+        // 5. Transport.abandon() cleanly terminates a stalled curl download and removes temp files.
+        DriveFile slowFile = self.must(self.api.upload("", "root", "stalled.bin", self.write("stalled.bin", "payload"), -1LL), "upload file for abandon test");
+        self.control(f"stall?on=download&target={slowFile.id}&seconds=8");
+        string abandonOut = self.scratch + "/abandoned.bin";
+        TransportFlight flight = self.transport.beginDownload(f"{self.base}/drive/v3/files/{slowFile.id}?alt=media", ["Authorization: Bearer access-1"], abandonOut);
+        Check.that(self.transport.flying(flight), "stalled download flight is running before abandon");
+        self.transport.abandon(flight);
+        Check.that(!self.transport.flying(flight), "abandoned download flight is stopped immediately");
+        Check.that(!FileSystem.exists(abandonOut), "abandoned download removes partial target file");
+    }
+
     private void secrets() {  // last: judges every request made above
         Vector<string> arguments = Strings.split(FileSystem.readText(self.recorded), "\n");
         int requests = 0;
+        bool sawProto = false;
+        bool sawFailWithBody = false;
         for argument in arguments {
             if (argument == "--config") { requests++; }
+            if (argument == "--proto") { sawProto = true; }
+            if (argument == "--fail-with-body") { sawFailWithBody = true; }
             Check.that(!argument.contains("Bearer") && !argument.toLower().contains("authorization") && !argument.contains("access-"), f"no command line carries the sign-in: {argument}");
             Check.that(!argument.contains("desktop-secret-value") && !argument.contains("refresh-ok"), f"no command line carries OAuth secrets: {argument}");
             Check.that(!argument.contains("://"), f"no command line carries an address, which may hold an upload session: {argument}");
         }
+        Check.that(sawProto && sawFailWithBody, "curl invocations enforce --proto and --fail-with-body");
         Check.that(requests > 40, f"the requests above were recorded ({requests})");
         Check.that(FileSystem.listDir(self.scratch + "/transport").length == 0, "and no request's private file is left behind");
     }
@@ -385,6 +462,7 @@ class RemoteContract {
         self.several();
         self.auth();
         self.thumbnails();
+        self.securityHardening();
         self.secrets();
     }
 }

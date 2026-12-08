@@ -63,6 +63,11 @@ class FakeDrive {
     private bool cutThenFails = false;
     private int failures = 0;
     private int failureStatus = 503;
+    private int rawCount = 0;
+    private int rawStatus = 502;
+    private string rawTarget = "";  // "", "token", or "api"
+    private string rawContentType = "text/html";
+    private string rawBody = "";
     private int shortBytes = -1;  // next download returns only this many
     private int retryAfter = 0;
     private long long quota = -1LL;  // how many bytes the account holds in all; -1: as many as are sent
@@ -419,6 +424,12 @@ class FakeDrive {
             self.failures = query.getOrDefault("count", "1").toInt();
             self.failureStatus = query.getOrDefault("status", "503").toInt();
             self.retryAfter = query.getOrDefault("retry-after", "0").toInt();
+        } else if (action == "raw") {
+            self.rawCount = query.getOrDefault("count", "1").toInt();
+            self.rawStatus = query.getOrDefault("status", "502").toInt();
+            self.rawTarget = query.getOrDefault("target", "");
+            self.rawContentType = query.getOrDefault("type", "text/html");
+            self.rawBody = request.body;
         } else if (action == "expire") {
             self.tokens.clear();
         } else if (action == "revoke") {  // the sign-in is withdrawn; `accept` names the one taken from now on, if any
@@ -522,6 +533,10 @@ class FakeDrive {
         if (path.startsWith("/__control/")) { return self.control(request, path.substring(11, path.length - 11)); }
         string range = request.header("range");
         self.log.push(range.isEmpty() ? f"{request.method} {path}" : f"{request.method} {path} {range}");
+        if (self.rawCount > 0 && (self.rawTarget.isEmpty() || (self.rawTarget == "token" && path == "/token") || (self.rawTarget == "api" && path != "/token"))) {
+            self.rawCount--;
+            return HTTPResponse(self.rawStatus, self.rawContentType, self.rawBody);
+        }
         if (path == "/token") { return self.token(request); }
         if (self.failures > 0) {
             self.failures--;

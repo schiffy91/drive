@@ -29,6 +29,8 @@ class Channel {
         return descriptor < 0 ? null : Channel(descriptor);
     }
 
+    public long peerUid() { return self.descriptor < 0 ? -1L : driveChannelPeerUid(self.descriptor); }
+
     public int handle() { return self.descriptor; }
 
     public bool isOpen() { return self.descriptor >= 0; }

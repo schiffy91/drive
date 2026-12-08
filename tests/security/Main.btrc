@@ -1,0 +1,528 @@
+import Library.Core.Text.Strings;
+import Library.Core.Time.DateTime;
+import Library.Net.HTTP;
+import Library.Net.Sockets;
+import Library.System.CLI;
+import Library.System.FileSystem;
+import Library.System.FileSystem.IO;
+import Library.System.Platform;
+
+import testkit.Check;
+import ../../src/auth/Login.btrc;
+import ../../src/door/Channel.btrc;
+import ../../src/engine/Engine.btrc;
+import ../../src/engine/Mirror.btrc;
+import ../../src/engine/Readers.btrc;
+import ../../src/engine/Uploader.btrc;
+import ../../src/remote/DriveApi.btrc;
+import ../../src/remote/DriveFile.btrc;
+import ../../src/remote/Transport.btrc;
+import ../../src/status/Held.btrc;
+import ../../src/status/Progress.btrc;
+import ../../src/store/Store.btrc;
+import ../../src/store/StoreFile.btrc;
+import ../../src/store/Volumes.btrc;
+
+// End-to-end verification of P0/P1 security hardening, per-item held-deletion IPC,
+// crash durability, rolling 24-hour deletion brake, UTF-8/NFC correctness, and macOS parity.
+class SecurityAndDurabilityContract {
+    private string base;
+    private string scratch;
+    private Transport transport;
+    private DriveApi api;
+    private string folderType = "application%2Fvnd.google-apps.folder";
+
+    public SecurityAndDurabilityContract(string port, string scratch) {
+        self.base = f"http://127.0.0.1:{port}";
+        self.scratch = scratch;
+        self.transport = Transport(scratch + "/transport");
+        self.transport.allowLocalHttp = true;
+        self.api = self.makeApi();
+    }
+
+    private DriveApi makeApi() {
+        DriveCredentials creds = DriveCredentials();
+        creds.clientId = "sec-client";
+        creds.clientSecret = "sec-secret";
+        creds.refreshToken = "refresh-ok";
+        DriveApi api = DriveApi(self.transport, creds);
+        api.apiBase = self.base;
+        api.tokenUrl = self.base + "/token";
+        api.backoffMilliseconds = 5;
+        return api;
+    }
+
+    private string control(string action, string body = "") {
+        TransportResponse response = self.transport.send("POST", f"{self.base}/__control/{action}", [], body);
+        Check.that(response.ok(), f"fake Drive accepts {action}: {response.status} {response.error}");
+        return response.body;
+    }
+
+    private string remoteFolder(string parent, string name) {
+        return JSONValue.parse(self.control(f"put?parent={parent}&name={HTTPUrl.encode(name)}&type={self.folderType}")).get("id").asString();
+    }
+
+    private string remoteFile(string parent, string name, string content) {
+        return JSONValue.parse(self.control(f"put?parent={parent}&name={HTTPUrl.encode(name)}", content)).get("id").asString();
+    }
+
+    private bool isTrashedOnDrive(string id) {
+        DriveFile? remote = self.api.file(id);
+        return remote == null || remote.trashed;
+    }
+
+    // Mirrors Door.discard(): moves a tracked entry from tree/ to trash/<id> and appends "removed <id>" to dirty/journal.
+    private string simulateLocalDelete(Store store, string storeRoot, string relPath) {
+        string real = store.real(relPath);
+        StoreFile? target = StoreFile.open(real);
+        Check.that(target != null, f"simulateLocalDelete opens {relPath}");
+        if (target == null) { return ""; }
+        string id = target.attribute("id");
+        Check.that(!id.isEmpty(), f"simulateLocalDelete finds Drive id on {relPath}");
+        string kept = f"{storeRoot}/trash/{id}";
+        Check.that(StorePaths.append(store.journal("journal"), f"removed {id}"), "append removed line to journal");
+        Check.that(StorePaths.rename(real, kept), f"move {relPath} to local trash");
+        target.setAttribute("trashed", f"{StorePaths.nowSeconds()}");
+        target.close();
+        return id;
+    }
+
+    // 1. Socket permissions (0700 parent dir, 0600 socket), peer UID verification (getpeereid/SO_PEERCRED),
+    //    zero-alloc EAGAIN poll path, and framed message round-trip.
+    private void socketSecurity() {
+        string runDir = self.scratch + "/sock-run";
+        FileSystem.mkdirp(runDir, 0o755);
+        FileSystem.chmod(runDir, 0o755);
+        string sockPath = runDir + "/engine.sock";
+
+        Channel? listenerOpt = Channel.listen(sockPath);
+        Check.that(listenerOpt != null, "Channel.listen succeeds on user runtime dir");
+        if (listenerOpt == null) { return; }
+        Channel listener = listenerOpt;
+
+        Check.that(FileSystem.stat(runDir).permissions() == 0o700, "Channel.listen tightens parent runtime directory to 0700");
+        Check.that(FileSystem.stat(sockPath).permissions() == 0o600, "Channel.listen locks Unix socket permissions to 0600");
+
+        Channel? clientOpt = Channel.connect(sockPath);
+        Check.that(clientOpt != null, "Channel.connect connects to 0600 socket as same UID");
+        if (clientOpt == null) {
+            listener.close();
+            return;
+        }
+        Channel client = clientOpt;
+
+        Channel? serverOpt = listener.accept();
+        Check.that(serverOpt != null, "Channel.accept verifies same-UID peer and accepts connection");
+        if (serverOpt == null) {
+            client.close();
+            listener.close();
+            return;
+        }
+        Channel server = serverOpt;
+
+        long myUid = (long)Platform.euid();
+        Check.that(server.peerUid() == myUid, f"accepted socket peerUid ({server.peerUid()}) matches geteuid() ({myUid})");
+        Check.that(client.peerUid() == myUid, f"connected socket peerUid ({client.peerUid()}) matches geteuid() ({myUid})");
+
+        // Poll repeatedly on an idle nonblocking socket (exercises zero-alloc EAGAIN sentinel path).
+        for (int i = 0; i < 500; i++) {
+            Check.equal(server.receive(), "", "idle Channel.receive returns empty string without closing");
+            Check.that(server.isOpen(), "socket remains open across EAGAIN polls");
+        }
+
+        // Round-trip small and larger framed payloads.
+        Check.that(client.send("keep-item\tDocuments/report.pdf"), "client sends framed IPC message");
+        Check.that(Channel.wait(server.handle(), -1, -1, 1000) == 1, "Channel.wait wakes on readable socket");
+        Check.equal(server.receive(), "keep-item\tDocuments/report.pdf", "server receives exact IPC message");
+
+        string big = "";
+        for (int i = 0; i < 150; i++) { big = big + "0123456789abcdef"; }
+        Check.that(server.send(big), "server sends 2400-byte framed reply");
+        Check.that(Channel.wait(client.handle(), -1, -1, 1000) == 1, "Channel.wait wakes on large reply");
+        Check.equal(client.receive(), big, "client receives full 2400-byte framed reply intact");
+
+        client.close();
+        Check.that(Channel.wait(server.handle(), -1, -1, 1000) == 1, "Channel.wait wakes on peer EOF");
+        Check.equal(server.receive(), "", "peer EOF returns empty string");
+        Check.that(!server.isOpen(), "peer EOF closes server channel cleanly");
+        listener.close();
+    }
+
+    // 2. Native.h > 8192-byte driveReadAllBytes (no truncation), pread error handling (no silent EOF),
+    //    and durable atomic writes.
+    private void nativeFileIOAndDurability() {
+        string bigPath = self.scratch + "/over-8k.bin";
+        Bytes payload = Bytes();
+        for (int i = 0; i < 32768; i++) { payload.append((i * 31 + 7) % 251); }
+        Check.that(File(bigPath, "wb").writeBytes(payload), "wrote 32 KiB test file");
+
+        Bytes? readBack = StorePaths.tryContents(bigPath);
+        Check.that(readBack != null, "StorePaths.tryContents succeeds on 32 KiB file");
+        if (readBack != null) {
+            Check.that(readBack.length == 32768, f"driveReadAllBytes reads full 32768 bytes without 8192 truncation (got {readBack.length})");
+            Check.that(readBack == payload, "32 KiB content matches byte for byte");
+        }
+
+        Check.that(StorePaths.tryContents(self.scratch + "/does-not-exist.bin") == null, "StorePaths.tryContents returns null on missing file instead of masking error as EOF");
+
+        // Verify StoreFile.tryRead / read surface pread errors instead of empty EOF.
+        StoreFile? opened = StoreFile.open(bigPath);
+        Check.that(opened != null, "StoreFile.open succeeds");
+        if (opened != null) {
+            Bytes? first16 = opened.tryRead(0LL, 16);
+            Check.that(first16 != null && first16.length == 16, "valid StoreFile.tryRead reads 16 bytes");
+            Bytes? eof = opened.tryRead(32768LL, 16);
+            Check.that(eof != null && eof.length == 0, "genuine EOF returns empty Bytes (not null)");
+            opened.close();
+            Check.that(opened.tryRead(0LL, 16) == null, "closed descriptor tryRead returns null instead of empty EOF");
+            bool threw = false;
+            try { opened.read(0LL, 16); } catch (string err) { threw = true; }
+            Check.that(threw, "StoreFile.read throws on I/O error instead of masking as EOF");
+        }
+
+        // Durable atomic write sets requested 0600 mode and replaces atomically.
+        string atomicPath = self.scratch + "/atomic-journal";
+        Check.that(StorePaths.writeAtomic(atomicPath, "v1\n", 0o600), "StorePaths.writeAtomic creates file");
+        Check.that(FileSystem.stat(atomicPath).permissions() == 0o600, "StorePaths.writeAtomic enforces 0600 permissions");
+        Check.equal(FileSystem.readText(atomicPath), "v1\n", "atomic v1 content matches");
+        Check.that(StorePaths.writeAtomic(atomicPath, "v2-updated\n", 0o600), "StorePaths.writeAtomic replaces file");
+        Check.equal(FileSystem.readText(atomicPath), "v2-updated\n", "atomic v2 content matches");
+        Check.that(StorePaths.removeDurable(atomicPath) && !FileSystem.exists(atomicPath), "StorePaths.removeDurable removes file cleanly");
+    }
+
+    // 3. Path traversal rejection, DriveFile ID validation, Windows quoting hardening.
+    private void pathAndQuotingValidation() {
+        Check.that(Volumes.isValidRelativePath("Documents/report.pdf", false), "normal relative path is valid");
+        Check.that(Volumes.isValidRelativePath("", true), "empty path allowed when allowEmpty=true");
+        Check.that(!Volumes.isValidRelativePath("Folder/", false), "trailing slash rejected by strict isValidRelativePath");
+        Check.equal(Volumes.cleanRelativePath("Folder/"), "Folder", "cleanRelativePath strips trailing slash on folder paths");
+        Check.that(!Volumes.isValidRelativePath("", false), "empty relative path rejected");
+        Check.that(!Volumes.isValidRelativePath(".", false), "dot path rejected");
+        Check.that(!Volumes.isValidRelativePath("..", false), "dotdot path rejected");
+        Check.that(!Volumes.isValidRelativePath("../etc/passwd", false), "leading traversal rejected");
+        Check.that(!Volumes.isValidRelativePath("Documents/../../etc/passwd", false), "embedded traversal rejected");
+        Check.that(!Volumes.isValidRelativePath("/etc/passwd", false), "absolute POSIX path rejected");
+        Check.that(!Volumes.isValidRelativePath("C:/Windows/System32", false), "Windows drive path rejected");
+        Check.that(!Volumes.isValidRelativePath("Documents\\sub\\a.txt", false), "backslash path rejected");
+        Check.that(!Volumes.isValidRelativePath("Documents/bad\nname.txt", false), "newline in path rejected");
+
+        Check.equal(Volumes.cleanRelativePath("Documents/Taxes/"), "Documents/Taxes", "cleanRelativePath trims trailing slash");
+        Check.equal(Volumes.cleanRelativePath("../escape"), "", "cleanRelativePath rejects traversal");
+        Check.equal(Volumes.cleanRelativePath("/abs/path"), "", "cleanRelativePath rejects absolute path");
+
+        Volumes vols = Volumes(self.scratch + "/vol-check");
+        bool threw = false;
+        try { vols.real("../etc/passwd"); } catch (string err) { threw = true; }
+        Check.that(threw, "Volumes.real throws on traversal path");
+        threw = false;
+        try { vols.real("/etc/passwd"); } catch (string err) { threw = true; }
+        Check.that(threw, "Volumes.real throws on absolute path");
+        threw = false;
+        try { Volumes.idLink(self.scratch + "/vol-check", "../escape"); } catch (string err) { threw = true; }
+        Check.that(threw, "Volumes.idLink throws on invalid Drive ID");
+
+        // Windows explorer quoting rejects cmd.exe metacharacters & injection attempts.
+        Check.equal(DrivePlatform.windowsSafeQuote("C:\\Users\\Alice\\Google Drive"), "\"C:\\Users\\Alice\\Google Drive\"", "windowsSafeQuote wraps clean Windows path in double quotes");
+        Check.equal(DrivePlatform.windowsSafeQuote("C:\\Drive&calc.exe"), "", "windowsSafeQuote rejects &");
+        Check.equal(DrivePlatform.windowsSafeQuote("C:\\Drive|whoami"), "", "windowsSafeQuote rejects |");
+        Check.equal(DrivePlatform.windowsSafeQuote("C:\\Drive\"&calc"), "", "windowsSafeQuote rejects embedded quotes");
+        Check.equal(DrivePlatform.windowsSafeQuote("C:\\Drive%TEMP%"), "", "windowsSafeQuote rejects %");
+        Check.equal(DrivePlatform.windowsSafeQuote("C:\\Drive>out.txt"), "", "windowsSafeQuote rejects >");
+        Check.equal(DrivePlatform.windowsSafeQuote("C:\\Drive\ncalc"), "", "windowsSafeQuote rejects newline");
+        Check.equal(DrivePlatform.openFolderMenuCommand("C:\\Drive\ncalc"), "", "openFolderMenuCommand rejects newline injection on all platforms");
+        Check.that(DrivePlatform.openFolderMenuCommand("-dangerous").contains("./-dangerous"), "openFolderMenuCommand neutralizes leading dash flag");
+        Check.that(!Login.openBrowser("http://insecure.example/"), "Login.openBrowser refuses non-HTTPS URL");
+        Check.that(!Login.openBrowser("file:///etc/passwd"), "Login.openBrowser refuses file:// URL");
+    }
+
+    // 4. UTF-8 codepoint-boundary truncation, Unicode NFC normalization (macOS NFD vs Google Drive NFC),
+    //    and startup .settling-* crash recovery.
+    private void unicodeAndCrashRecovery() {
+        // UTF-8 safe truncation: 2-byte, 3-byte, and 4-byte codepoints straddling the 240-byte limit.
+        string prefix239 = "";
+        for (int i = 0; i < 239; i++) { prefix239 = prefix239 + "a"; }
+        string twoByte = Store.localName(prefix239 + "\u00e9tail");     // 239 + 2 bytes -> must drop 'é', NOT split it
+        string threeByte = Store.localName(prefix239 + "\u8a9etail");   // 239 + 3 bytes
+        string fourByte = Store.localName(prefix239 + "\U0001f680tail"); // 239 + 4 bytes
+        Check.that(twoByte.length <= 240 && UTF8.valid(twoByte, twoByte.length) && twoByte == prefix239, f"2-byte UTF-8 boundary truncation is valid UTF-8 (len {twoByte.length})");
+        Check.that(threeByte.length <= 240 && UTF8.valid(threeByte, threeByte.length) && threeByte == prefix239, f"3-byte UTF-8 boundary truncation is valid UTF-8 (len {threeByte.length})");
+        Check.that(fourByte.length <= 240 && UTF8.valid(fourByte, fourByte.length) && fourByte == prefix239, f"4-byte UTF-8 boundary truncation is valid UTF-8 (len {fourByte.length})");
+
+        string allEmoji = "";
+        for (int i = 0; i < 80; i++) { allEmoji = allEmoji + "\U0001f680"; } // 320 bytes
+        string cutEmoji = Store.localName(allEmoji);
+        Check.that(cutEmoji.length == 240 && UTF8.valid(cutEmoji, cutEmoji.length), f"80 emojis truncate cleanly at 60 emojis (240 bytes, got {cutEmoji.length})");
+
+        // Unicode NFC normalization: macOS NFD vs Google Drive NFC.
+        string nfdCafe = "cafe\u0301.txt";
+        string nfcCafe = "caf\u00e9.txt";
+        Check.equal(StorePaths.normalizeNfc(nfdCafe), nfcCafe, "NFD Latin accented filename normalizes to NFC");
+        Check.equal(Store.localName(nfdCafe), nfcCafe, "Store.localName normalizes NFD to NFC");
+        Check.equal(StorePaths.normalizeNfc("\u304b\u3099.txt"), "\u304c.txt", "NFD Kana voiced mark normalizes to NFC");
+        Check.equal(StorePaths.normalizeNfc("\u1112\u1161\u11ab.txt"), "\ud55c.txt", "NFD Hangul Jamo composes to NFC");
+
+        // Verify zero rename churn between NFD local entry and NFC Drive metadata.
+        string uniRoot = self.scratch + "/store-unicode";
+        Store uniStore = Store(uniRoot);
+        string uniFolder = self.remoteFolder("root", "Unicode");
+        string nfcId = self.remoteFile(uniFolder, nfcCafe, "espresso");
+        Mirror uniMirror = Mirror(self.api, uniStore);
+        uniMirror.deleteLimit = 0;
+        uniMirror.build();
+        Check.that(!uniStore.filePath(nfcId).isEmpty(), "NFC file from Drive is mirrored into Store");
+        StoreFile? mirroredCafe = uniStore.file(nfcId);
+        Check.that(mirroredCafe != null, "NFC file opens by id");
+        if (mirroredCafe != null) {
+            Check.equal(StorePaths.normalizeNfc(mirroredCafe.attribute("local")), nfcCafe, "stored local attribute normalizes to NFC");
+            // Simulate APFS returning NFD bytes for the file's local attribute / path lookup.
+            mirroredCafe.setAttribute("local", nfdCafe);
+            mirroredCafe.close();
+        }
+        Uploader uniUploader = Uploader(self.api, uniStore);
+        uniUploader.quietSeconds = 0;
+        uniUploader.queue("Unicode/" + nfcCafe);
+        self.control("log?clear=1");
+        uniUploader.work();
+        Check.that(!self.control("log").contains("PATCH /drive/v3/files/"), "macOS NFD vs Drive NFC produces zero rename PATCH churn");
+
+        // Startup .settling-* crash recovery: tracked .settling-* reconciled, untracked garbage deleted.
+        Check.that(uniUploader.local(".settling-temp-123"), "Uploader.local ignores .settling-* temporary files");
+        string garbagePath = uniStore.tree() + "/Unicode/.settling-orphan-garbage";
+        Check.that(Path.writeAll(garbagePath, "half-written crash trash"), "planted untracked .settling- garbage");
+        string recoveredId = self.remoteFile(uniFolder, "recovered.txt", "important");
+        uniMirror.follow();
+        string canonicalPath = uniStore.filePath(recoveredId);
+        Check.that(!canonicalPath.isEmpty(), "recovered.txt is mirrored before simulated crash");
+        string strandedPath = uniStore.tree() + "/Unicode/.settling-crash-99";
+        Check.that(StorePaths.rename(canonicalPath, strandedPath), "simulated mid-settle crash leaving .settling-crash-99");
+        Check.that(FileSystem.exists(strandedPath) && !FileSystem.exists(canonicalPath), "canonical path absent while stranded .settling- exists");
+
+        Store restarted = Store(uniRoot);
+        restarted.scan();
+        Check.that(restarted.recoveredSettling >= 2, f"startup scan recovered stranded .settling-* files (count {restarted.recoveredSettling})");
+        Check.that(!FileSystem.exists(garbagePath), "untracked .settling-* garbage was deleted on startup");
+        Check.that(!FileSystem.exists(strandedPath) && FileSystem.exists(canonicalPath), "tracked .settling-* file was reconciled back to canonical filename");
+        Check.equal(restarted.filePath(recoveredId), canonicalPath, "reconciled file is indexed at canonical path");
+    }
+
+    // 5. Rolling 24-hour remote deletion brake: persists across polls AND restarts, never resets per poll,
+    //    and prunes entries older than the 24-hour window.
+    private void rolling24hDeletionBrake() {
+        string brakeRoot = self.scratch + "/store-brake";
+        string folderId = self.remoteFolder("root", "BrakeBatch");
+        Vector<string> ids = [];
+        for (int i = 1; i <= 7; i++) { ids.push(self.remoteFile(folderId, f"item-{i}.dat", f"data-{i}")); }
+
+        Store store1 = Store(brakeRoot);
+        Mirror mirror1 = Mirror(self.api, store1);
+        mirror1.deleteLimit = 5;
+        mirror1.deletePercent = 100;  // isolate absolute count limit
+        mirror1.deleteWindowSeconds = 86400;
+        mirror1.build();
+        Check.that(!mirror1.braked, "initial build is not braked");
+
+        // Poll 1: delete 2 files (below limit 5).
+        self.control(f"delete?id={ids.get(0)}");
+        self.control(f"delete?id={ids.get(1)}");
+        Check.that(mirror1.follow() && !mirror1.braked, "poll 1 deletes 2 files without tripping limit 5");
+        Check.that(FileSystem.exists(brakeRoot + "/remote-deletions"), "rolling deletion ledger is persisted on disk");
+        Check.that(FileSystem.stat(brakeRoot + "/remote-deletions").permissions() == 0o600, "remote-deletions ledger is 0600");
+
+        // Restart Store & Mirror from disk — staggered poll 2 deletes 2 more (cumulative = 4 <= 5).
+        Store store2 = Store(brakeRoot);
+        store2.scan();
+        Mirror mirror2 = Mirror(self.api, store2);
+        mirror2.deleteLimit = 5;
+        mirror2.deletePercent = 100;
+        mirror2.deleteWindowSeconds = 86400;
+        self.control(f"delete?id={ids.get(2)}");
+        self.control(f"delete?id={ids.get(3)}");
+        Check.that(mirror2.follow() && !mirror2.braked, "poll 2 after restart deletes 2 more (4 total in 24h) without tripping limit 5");
+
+        // Restart Store & Mirror AGAIN — staggered poll 3 deletes 2 more (cumulative = 6 > 5 -> MUST TRIP BRAKE!).
+        Store store3 = Store(brakeRoot);
+        store3.scan();
+        Mirror mirror3 = Mirror(self.api, store3);
+        mirror3.deleteLimit = 5;
+        mirror3.deletePercent = 100;
+        mirror3.deleteWindowSeconds = 86400;
+        self.control(f"delete?id={ids.get(4)}");
+        self.control(f"delete?id={ids.get(5)}");
+        Check.that(!mirror3.follow() && mirror3.braked, "staggered poll 3 after restart trips rolling 24h deletion brake at 6 > 5!");
+        Check.that(mirror3.heldEntries().length >= 1, "at least one item from poll 3 is held by the rolling 24h brake");
+
+        // Resume clears the rolling ledger and lets remaining deletions finish.
+        mirror3.resume();
+        Check.that(mirror3.follow() && !mirror3.braked, "explicit resume lets held deletions through and clears brake");
+
+        // Verify entries older than 24h are pruned and do NOT trip the brake.
+        long long expiredTs = StorePaths.nowSeconds() - 90000LL;  // 25 hours ago
+        StorePaths.writeAtomic(brakeRoot + "/remote-deletions", f"{expiredTs} 5\n", 0o600);
+        Store store4 = Store(brakeRoot);
+        store4.scan();
+        Mirror mirror4 = Mirror(self.api, store4);
+        mirror4.deleteLimit = 5;
+        mirror4.deletePercent = 100;
+        mirror4.deleteWindowSeconds = 86400;
+        self.control(f"delete?id={ids.get(6)}");
+        Check.that(mirror4.follow() && !mirror4.braked, "deletions older than 24h are pruned and do not trip brake");
+    }
+
+    // 6. Per-item held-deletion IPC (keep-item and allow-delete-item) for BOTH local ("here")
+    //    and remote ("drive") held deletions + Engine IPC path validation.
+    private void perItemHeldDeletionIpc() {
+        string ipcRoot = self.scratch + "/store-ipc";
+        string runDir = self.scratch + "/run-ipc";
+        FileSystem.mkdirp(runDir, 0o700);
+        string hereFolder = self.remoteFolder("root", "HereHeld");
+        string remoteFolder = self.remoteFolder("root", "RemoteHeld");
+        Vector<string> hereIds = [];
+        Vector<string> remoteIds = [];
+        for (int i = 1; i <= 4; i++) {
+            hereIds.push(self.remoteFile(hereFolder, f"h{i}.txt", f"here-body-{i}"));
+            remoteIds.push(self.remoteFile(remoteFolder, f"r{i}.txt", f"remote-body-{i}"));
+        }
+
+        Store store = Store(ipcRoot);
+        Engine engine = Engine(self.api, store, runDir + "/door.sock");
+        engine.uploader.deleteLimit = 2;
+        engine.uploader.deletePercent = 100;
+        engine.uploader.deleteWindowSeconds = 86400;
+        engine.following().deleteLimit = 2;
+        engine.following().deletePercent = 100;
+        engine.following().deleteWindowSeconds = 86400;
+        engine.following().build();
+
+        // First verify Engine.command rejects traversal paths across all path-accepting commands.
+        Check.equal(engine.command(null, "keep-item\t../etc/passwd"), "invalid path\n", "keep-item rejects path traversal");
+        Check.equal(engine.command(null, "allow-delete-item\t/etc/passwd"), "invalid path\n", "allow-delete-item rejects absolute path");
+        Check.equal(engine.command(null, "pin\t../escape"), "invalid path\n", "pin rejects path traversal");
+        Check.equal(engine.command(null, "unpin\ta/../b"), "invalid path\n", "unpin rejects embedded traversal");
+        Check.equal(engine.command(null, "expect\t../secret"), "invalid path\n", "expect rejects traversal");
+        Check.equal(engine.command(null, "bring\t/tmp/src\t../dst"), "invalid path\n", "bring rejects traversal");
+        Check.equal(engine.command(null, "take\t1\t/tmp/src\t../dst"), "invalid path\n", "take rejects traversal");
+
+        // --- Part A: Local ("here") held deletions ---
+        for (int i = 1; i <= 4; i++) { self.simulateLocalDelete(store, ipcRoot, f"HereHeld/h{i}.txt"); }
+        engine.uploader.collect();
+        engine.uploader.work();
+        Check.that(engine.uploader.braked && engine.uploader.heldEntries().length == 4, f"all 4 local deletions are held (got {engine.uploader.heldEntries().length})");
+
+        // keep-item on ONLY HereHeld/h1.txt -> h1 returns, h2/h3/h4 stay held!
+        string keepHere = engine.command(null, "keep-item\tHereHeld/h1.txt");
+        Check.equal(keepHere, "ok 1\n", f"keep-item on local held file returns ok 1 (got {keepHere})");
+        Check.that(FileSystem.exists(store.real("HereHeld/h1.txt")), "HereHeld/h1.txt was restored to local tree");
+        Check.that(!self.isTrashedOnDrive(hereIds.get(0)), "HereHeld/h1.txt was NOT trashed on Drive");
+        Check.that(engine.uploader.braked && engine.uploader.heldEntries().length == 3, "other 3 local deletions remain held after single keep-item");
+        for (int i = 1; i <= 3; i++) {
+            Check.that(!self.isTrashedOnDrive(hereIds.get(i)), f"HereHeld/h{i + 1}.txt is still untouched on Drive");
+        }
+
+        // allow-delete-item on ONLY HereHeld/h2.txt -> ONLY h2 is trashed on Drive, h3/h4 stay held!
+        string allowHere = engine.command(null, "allow-delete-item\tHereHeld/h2.txt");
+        Check.equal(allowHere, "ok 1\n", f"allow-delete-item on local held file returns ok 1 (got {allowHere})");
+        Check.that(self.isTrashedOnDrive(hereIds.get(1)), "HereHeld/h2.txt WAS trashed on Drive");
+        Check.that(!self.isTrashedOnDrive(hereIds.get(2)) && !self.isTrashedOnDrive(hereIds.get(3)), "HereHeld/h3.txt and h4.txt remain UNTRASHED on Drive");
+        Check.that(engine.uploader.braked && engine.uploader.heldEntries().length == 2, "only h3 and h4 remain held");
+
+        // Verify held file written atomically reflects only the remaining 2 items.
+        Vector<HeldEntry> diskHeld = HeldList.read(runDir);
+        Check.that(diskHeld.length == 2, f"persisted held file has 2 remaining items (got {diskHeld.length})");
+
+        // --- Part B: Remote ("drive") held deletions ---
+        // Trash 4 remote files on FakeDrive (so untrash restore can be tested cleanly!).
+        for (int i = 0; i < 4; i++) { self.control(f"trash?id={remoteIds.get(i)}"); }
+        Check.that(!engine.following().follow() && engine.following().braked, "4 remote trashes trip Mirror delete brake at limit 2");
+        Vector<HeldEntry> remoteHeld = engine.following().heldEntries();
+        Check.that(remoteHeld.length >= 2, f"at least 2 remote deletions are held (got {remoteHeld.length})");
+        string firstRemotePath = remoteHeld.get(0).path;
+        string secondRemotePath = remoteHeld.get(1).path;
+        StoreFile? firstSf = StoreFile.open(store.real(firstRemotePath));
+        Check.that(firstSf != null, f"first held remote item {firstRemotePath} still exists locally");
+        string firstRemoteId = firstSf == null ? "" : firstSf.attribute("id");
+        if (firstSf != null) { firstSf.close(); }
+
+        // keep-item on ONLY the first remote held item -> untrashed on Drive, stays locally, second stays held!
+        string keepRemote = engine.command(null, f"keep-item\t{firstRemotePath}");
+        Check.equal(keepRemote, "ok 1\n", f"keep-item on remote held item returns ok 1 (got {keepRemote})");
+        Check.that(FileSystem.exists(store.real(firstRemotePath)), f"kept remote item {firstRemotePath} remains in local tree");
+        Check.that(!self.isTrashedOnDrive(firstRemoteId), f"kept remote item {firstRemotePath} was untrashed on Drive");
+        Check.that(engine.following().braked, "Mirror brake remains active for remaining remote held items");
+        Check.that(FileSystem.exists(store.real(secondRemotePath)), f"other held remote item {secondRemotePath} still exists locally");
+
+        // allow-delete-item on ONLY the second remote held item -> removed locally, first item stays intact!
+        string allowRemote = engine.command(null, f"allow-delete-item\t{secondRemotePath}");
+        Check.equal(allowRemote, "ok 1\n", f"allow-delete-item on remote held item returns ok 1 (got {allowRemote})");
+        Check.that(!FileSystem.exists(store.real(secondRemotePath)), f"allowed remote item {secondRemotePath} was removed from local tree");
+        Check.that(FileSystem.exists(store.real(firstRemotePath)), f"previously kept remote item {firstRemotePath} is untouched");
+    }
+
+    // 7. Interactive LoginSession loopback OAuth flow (URL generation, callback exchange, 0700/0600 save).
+    private void interactiveLoginSession() {
+        DriveCredentials client = DriveCredentials();
+        client.clientId = "interactive-client-id";
+        client.clientSecret = "interactive-client-secret";
+        LoginSession session = LoginSession.start(client, ["https://www.googleapis.com/auth/drive"], 18585, self.base + "/token", true);
+        try {
+            Check.that(session.url.startsWith("https://accounts.google.com/o/oauth2/v2/auth?"), f"LoginSession builds real Google OAuth URL: {session.url}");
+            Check.that(session.url.contains("client_id=interactive-client-id") && session.url.contains("code_challenge="), "OAuth URL contains client_id and PKCE code_challenge");
+            TCPStream cb = TCPStream.connectHost("127.0.0.1", session.port, 2000);
+            Check.that(cb.isOpen() && cb.writeBytes(Bytes.fromString(f"GET /?state={session.state}&code=session-ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), 2000), "loopback callback sent");
+            string code = session.pollCodeOnce();
+            Check.equal(code, "session-ok", "LoginSession.pollCodeOnce receives authorization code");
+            DriveCredentials granted = session.exchangeCode(code, self.transport);
+            Check.equal(granted.refreshToken, "refresh-ok", "LoginSession.exchangeCode obtains refresh token");
+            string destDir = self.scratch + "/oauth-session-dir";
+            string destFile = destDir + "/creds.json";
+            Login.save(granted, destFile);
+            Check.that(FileSystem.stat(destDir).permissions() == 0o700, "OAuth credentials dir is 0700");
+            Check.that(FileSystem.stat(destFile).permissions() == 0o600, "OAuth credentials file is 0600");
+        } finally {
+            session.stop();
+        }
+    }
+
+    // 8. macOS & cross-platform portability: POSIX gethostname(), proc_pidpath() reader identification,
+    //    and user-owned defaultRuntimeDir() (never hardcoded /run/drive).
+    private void portability() {
+        string host = Platform.hostname().trim();
+        Check.that(!host.isEmpty(), f"Platform.hostname() returns real POSIX hostname (got '{host}')");
+
+        Readers readers = Readers(self.scratch + "/readers.json");
+        Reader me = readers.identify(Platform.pid());
+        Check.that(!me.key.isEmpty() && me.key != "unknown", f"Readers.identify(self) resolves real process name via proc_pidpath / procfs (got '{me.key}')");
+
+        // Verify Readers.decide persists atomically at 0600.
+        Check.that(readers.decide(me.key, "allow"), "Readers.decide accepts allow");
+        Check.that(FileSystem.stat(self.scratch + "/readers.json").permissions() == 0o600, "readers.json is saved with 0600 permissions");
+
+        string rt = DrivePlatform.defaultRuntimeDir();
+        Check.that(!rt.isEmpty() && rt != "/run/drive", f"defaultRuntimeDir() uses user runtime directory, never /run/drive (got '{rt}')");
+        Check.that(rt.length <= 84 || Environment.get("DRIVE_RUNTIME", "").length > 0 || Environment.get("XDG_RUNTIME_DIR", "").length > 0, f"defaultRuntimeDir() fits Unix socket sun_path budget (len {rt.length})");
+    }
+
+    public void run() {
+        self.socketSecurity();
+        self.nativeFileIOAndDurability();
+        self.pathAndQuotingValidation();
+        self.unicodeAndCrashRecovery();
+        self.rolling24hDeletionBrake();
+        self.perItemHeldDeletionIpc();
+        self.interactiveLoginSession();
+        self.portability();
+    }
+}
+
+int main(Vector<string> given) {
+    try {
+        CLIArgs args = CLIArgs.from(given);
+        string usage = "usage: drive-security-contract PORT SCRATCH";
+        SecurityAndDurabilityContract(args.require(0, usage), args.require(1, usage)).run();
+        print("PASS: Drive P0 security, honesty, durability & macOS parity contract");
+        return 0;
+    } catch (string error) {
+        print(f"FAIL: {error}");
+        return 1;
+    }
+    return 1;
+}

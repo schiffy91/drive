@@ -5,9 +5,13 @@ name = "nixos_drive"
 exports = [
 	"ask.AskDialog",
 	"auth.Login",
+	"door.Channel",
+	"engine.Engine",
 	"engine.Mirror",
 	"engine.Planner",
+	"engine.Readers",
 	"engine.Thumbnails",
+	"engine.Uploader",
 	"remote.DriveApi",
 	"remote.DriveFile",
 	"remote.Timestamp",
@@ -16,7 +20,8 @@ exports = [
 	"status.Progress",
 	"status.StatusWindow",
 	"store.Store",
-	"store.StoreFile"
+	"store.StoreFile",
+	"store.Volumes"
 ]
 
 [[native.bindings]]
@@ -44,8 +49,14 @@ symbols = [
 	"driveReopenFlags",
 	"driveCloseDescriptor",
 	"driveAppend",
+	"driveWriteAtomicDurable",
+	"driveSyncDir",
+	"driveRemoveDurable",
 	"driveReadAtBytes",
 	"driveReadAllBytes",
+	"driveProcessPath",
+	"driveProcessArguments",
+	"driveNormalizeNfc",
 	"driveListKinds",
 	"driveCountEntries",
 	"driveAttributeText",
@@ -81,6 +92,9 @@ symbols = [
 owned-results = [
 	"driveReadAtBytes",
 	"driveReadAllBytes",
+	"driveProcessPath",
+	"driveProcessArguments",
+	"driveNormalizeNfc",
 	"driveListKinds",
 	"driveAttributeText",
 	"driveFormatLocalTime"
@@ -88,7 +102,12 @@ owned-results = [
 read-only-borrows = [
 	"driveOpen.path",
 	"driveOpenAt.name",
+	"driveWriteAtomicDurable.path",
+	"driveWriteAtomicDurable.content",
+	"driveSyncDir.dirPath",
+	"driveRemoveDurable.path",
 	"driveReadAllBytes.path",
+	"driveNormalizeNfc.text",
 	"driveListKinds.path",
 	"driveCountEntries.path",
 	"driveAppend.path",
@@ -113,7 +132,7 @@ borrowed-parameters = [
 	"driveBufferLength.handle",
 	"driveTextValue.handle"
 ]
-os = ["linux"]
+os = ["linux", "macos"]
 
 [native.bindings.resources.DriveBufferHandle]
 ownership = "unique"
@@ -150,6 +169,7 @@ symbols = [
 	"driveMessageRelease",
 	"driveMessageStatus",
 	"driveMessageText",
+	"driveChannelPeerUid",
 	"driveChannelListen",
 	"driveChannelAccept",
 	"driveChannelConnect",
@@ -168,7 +188,7 @@ borrowed-parameters = [
 	"driveMessageStatus.handle",
 	"driveMessageText.handle"
 ]
-os = ["linux"]
+os = ["linux", "macos"]
 
 [native.bindings.resources.DriveMessageHandle]
 ownership = "unique"

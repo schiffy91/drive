@@ -11,7 +11,7 @@ class HeldScenario {
     private Guest machine;
     private Guest cloud;
     private string mount;
-    private string engine = "--quiet 1 --machine TEST --delete-limit 3 --budget-files 0";
+    private string engine = "--quiet 1 --machine TEST --delete-limit 3 --budget-files 0 --allow-test-http";
 
     public HeldScenario(Guest machine, Guest cloud) {
         self.machine = machine;
@@ -212,7 +212,7 @@ class HeldScenario {
         print("Ordinary deletions spaced apart past the window are not held");
         self.machine.succeed(f"rm {self.mount}/Untouched/Untouched-1.sav {self.mount}/Untouched/Untouched-2.sav");
         self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py Untouched-2.sav | grep -q ' True$' && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
-        self.machine.succeed("date -s '+15 minutes'");
+        self.machine.succeed("date -s '+25 hours'");
         self.machine.succeed(f"rm {self.mount}/Untouched/Untouched-3.sav {self.mount}/Untouched/Untouched-4.sav");
         self.machine.waitUntil(f"curl -sS -X POST '{self.drive.fake}/__control/dump' | python3 /var/lib/drive-test/entries.py Untouched-4.sav | grep -q ' True$' && drive status --runtime {self.drive.runtime} | grep -q ' 0 changes to send'");
         Check.that(self.held().contains("No deletions are waiting"), "deletions past the quiet window start fresh and are not held");

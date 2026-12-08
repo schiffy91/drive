@@ -20,30 +20,78 @@ import Library.UI.Native.Popover;
 import Library.UI.Native.SearchField;
 import Library.UI.Native.SymbolRasterizer;
 
+import ../auth/Login.btrc;
+import ../remote/DriveApi.btrc;
+import ../remote/Transport.btrc;
 import ../ui/Theme.btrc;
 import ./Held.btrc;
 import ./Progress.btrc;
 
 enum DriveStatusJobKind {
-	DRIVE_STATUS_JOB_COMMAND,
-	DRIVE_STATUS_JOB_REFRESH
+	DRIVE_STATUS_JOB_ARGV,
+	DRIVE_STATUS_JOB_OPEN_FOLDER,
+	DRIVE_STATUS_JOB_OPEN_URL,
+	DRIVE_STATUS_JOB_COPY_TEXT,
+	DRIVE_STATUS_JOB_TOGGLE_PAUSE,
+	DRIVE_STATUS_JOB_REFRESH,
+	DRIVE_STATUS_JOB_AUTH_START,
+	DRIVE_STATUS_JOB_AUTH
 };
 
 class DriveStatusWork extends BackgroundJobWork {
 	public DriveStatusJobKind kind;
-	public string command = "";
+	public string executable = "";
+	public Vector<string> arguments = [];
+	public string targetText = "";
 	public string runtime = "";
 	public bool loadHeld = false;
 	public bool triggerHeldRefresh = false;
 	public DriveProgress? progress = null;
 	public string heldText = "";
 	public Vector<HeldEntry> entries = [];
+	public DriveCredentials? authClient = null;
+	public string authClientPath = "";
+	public string authTokenUrl = "https://oauth2.googleapis.com/token";
+	public int authPreferredPort = 53683;
+	public LoginSession? authSession = null;
+	public string authUrl = "";
+	public string authSavePath = "";
+	public bool authLaunchBrowser = true;
+	public int authWaitSeconds = 300;
+	public bool authAllowLocalHttp = false;
+	public bool authSucceeded = false;
+	public string authError = "";
 
 	public DriveStatusWork(DriveStatusJobKind kind) { self.kind = kind; }
 
-	class DriveStatusWork forCommand(string command) {
-		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_COMMAND);
-		work.command = command;
+	class DriveStatusWork forArgv(string executable, Vector<string> arguments) {
+		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_ARGV);
+		work.executable = executable;
+		work.arguments = arguments;
+		return work;
+	}
+
+	class DriveStatusWork forOpenFolder(string path) {
+		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_OPEN_FOLDER);
+		work.targetText = path;
+		return work;
+	}
+
+	class DriveStatusWork forOpenUrl(string url) {
+		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_OPEN_URL);
+		work.targetText = url;
+		return work;
+	}
+
+	class DriveStatusWork forCopyText(string text) {
+		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_COPY_TEXT);
+		work.targetText = text;
+		return work;
+	}
+
+	class DriveStatusWork forTogglePause(string runtime) {
+		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_TOGGLE_PAUSE);
+		work.runtime = runtime;
 		return work;
 	}
 
@@ -54,20 +102,127 @@ class DriveStatusWork extends BackgroundJobWork {
 		work.triggerHeldRefresh = triggerHeldRefresh;
 		return work;
 	}
+
+	class DriveStatusWork forAuthStart(string runtime, string clientPath, string savePath, string tokenUrl, bool launchBrowser, int preferredPort, int waitSeconds, bool allowLocalHttp) {
+		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_AUTH_START);
+		work.runtime = runtime;
+		work.authClientPath = clientPath;
+		work.authSavePath = savePath;
+		work.authTokenUrl = tokenUrl;
+		work.authLaunchBrowser = launchBrowser;
+		work.authPreferredPort = preferredPort;
+		work.authWaitSeconds = waitSeconds;
+		work.authAllowLocalHttp = allowLocalHttp;
+		return work;
+	}
+
+	class DriveStatusWork forAuth(string runtime, LoginSession session, string savePath, bool launchBrowser, int waitSeconds, bool allowLocalHttp) {
+		DriveStatusWork work = DriveStatusWork(DRIVE_STATUS_JOB_AUTH);
+		work.runtime = runtime;
+		work.authSession = session;
+		work.authSavePath = savePath;
+		work.authLaunchBrowser = launchBrowser;
+		work.authWaitSeconds = waitSeconds;
+		work.authAllowLocalHttp = allowLocalHttp;
+		return work;
+	}
 }
 
 BackgroundJobCompletionKind runDriveStatusJob(BackgroundJobWork work, BackgroundJobCancellation cancellation) {
 	DriveStatusWork job = (DriveStatusWork)work;
-	if (cancellation.requested()) { return BACKGROUND_JOB_CANCELLED; }
-	if (job.kind == DRIVE_STATUS_JOB_COMMAND) {
-		UnixShell().run(job.command, logFailure=false);
+	if (cancellation.requested()) {
+		LoginSession? pending = job.authSession;
+		if (pending != null) { pending.stop(); }
+		return BACKGROUND_JOB_CANCELLED;
+	}
+	if (job.kind == DRIVE_STATUS_JOB_ARGV) {
+		Process.run(job.executable, job.arguments, timeoutMilliseconds=60000);
+		return BACKGROUND_JOB_COMPLETED;
+	}
+	if (job.kind == DRIVE_STATUS_JOB_OPEN_FOLDER) {
+		DrivePlatform.openFolder(job.targetText);
+		return BACKGROUND_JOB_COMPLETED;
+	}
+	if (job.kind == DRIVE_STATUS_JOB_OPEN_URL) {
+		Login.openBrowser(job.targetText);
+		return BACKGROUND_JOB_COMPLETED;
+	}
+	if (job.kind == DRIVE_STATUS_JOB_COPY_TEXT) {
+		DrivePlatform.copyText(job.targetText);
+		return BACKGROUND_JOB_COMPLETED;
+	}
+	if (job.kind == DRIVE_STATUS_JOB_TOGGLE_PAUSE) {
+		DriveProgress cur = DriveProgress.read(job.runtime);
+		string sub = cur.paused ? "unpause" : "pause";
+		Process.run("drive", [sub, "--runtime", job.runtime], timeoutMilliseconds=15000);
+		return BACKGROUND_JOB_COMPLETED;
+	}
+	if (job.kind == DRIVE_STATUS_JOB_AUTH_START) {
+		DriveCredentials? client = job.authClient;
+		if (client == null && !job.authClientPath.isEmpty()) { client = DriveCredentials.fromClientFile(job.authClientPath); }
+		if (client == null && !job.authSavePath.isEmpty()) { client = DriveCredentials.fromClientFile(job.authSavePath); }
+		if (client == null) {
+			job.authError = f"No OAuth client configured at {job.authSavePath}. Add your Google desktop OAuth client JSON and click Sign In\u2026 again.";
+			return BACKGROUND_JOB_COMPLETED;
+		}
+		if (cancellation.requested()) { return BACKGROUND_JOB_CANCELLED; }
+		Vector<string> scopes = ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/pubsub"];
+		try {
+			LoginSession session = LoginSession.start(client, scopes, job.authPreferredPort, job.authTokenUrl, true);
+			if (cancellation.requested()) {
+				session.stop();
+				return BACKGROUND_JOB_CANCELLED;
+			}
+			job.authSession = session;
+			job.authUrl = session.url;
+			if (job.authLaunchBrowser) { session.openInBrowser(); }
+			job.authSucceeded = true;
+		} catch (string error) {
+			job.authError = f"Could not start sign-in listener: {error}";
+		}
+		return BACKGROUND_JOB_COMPLETED;
+	}
+	if (job.kind == DRIVE_STATUS_JOB_AUTH) {
+		LoginSession? sessionOpt = job.authSession;
+		if (sessionOpt == null) {
+			job.authError = "Sign-in session was not initialized";
+			return BACKGROUND_JOB_COMPLETED;
+		}
+		LoginSession session = sessionOpt;
+		try {
+			if (job.authLaunchBrowser) { session.openInBrowser(); }
+			string code = "";
+			for (int waited = 0; waited < job.authWaitSeconds && code.isEmpty(); waited++) {
+				if (cancellation.requested()) {
+					session.stop();
+					return BACKGROUND_JOB_CANCELLED;
+				}
+				code = session.pollCodeOnce();
+			}
+			session.stop();
+			if (cancellation.requested()) { return BACKGROUND_JOB_CANCELLED; }
+			if (code.isEmpty()) {
+				job.authError = "Sign-in timed out before Google returned a response.";
+				return BACKGROUND_JOB_COMPLETED;
+			}
+			string scratchDir = f"{job.runtime}/auth-{Platform.pid()}";
+			Transport transport = Transport(scratchDir);
+			if (job.authAllowLocalHttp) { transport.allowLocalHttp = true; }
+			DriveCredentials granted = session.exchangeCode(code, transport);
+			Login.save(granted, job.authSavePath);
+			Process.run("drive", ["status", "--runtime", job.runtime], timeoutMilliseconds=5000);
+			job.authSucceeded = true;
+		} catch (string error) {
+			session.stop();
+			job.authError = error;
+		}
 		return BACKGROUND_JOB_COMPLETED;
 	}
 	DriveProgress progress = DriveProgress.read(job.runtime);
-	DriveUsage.apply(progress, FileSystem.readText(DriveUsage.file()));
+	DriveUsage.apply(progress, FileSystem.readText(DriveUsage.file(job.runtime)));
 	job.progress = progress;
 	if (job.loadHeld || progress.held) {
-		if (job.triggerHeldRefresh && progress.held) { UnixShell().run(DrivePlatform.detachedCommand("drive held"), logFailure=false); }
+		if (job.triggerHeldRefresh && progress.held) { Process.run("drive", ["held", "--runtime", job.runtime], timeoutMilliseconds=15000); }
 		job.heldText = FileSystem.readText(HeldList.file(job.runtime));
 		job.entries = HeldList.read(job.runtime);
 	}
@@ -92,7 +247,9 @@ enum StatusActionKind {
 	STATUS_ACTION_DISMISS_SETTINGS = 15,
 	STATUS_ACTION_RESTORE_SELECTED = 16,
 	STATUS_ACTION_APPROVE_SELECTED = 17,
-	STATUS_ACTION_DISMISS_CONFLICT = 18
+	STATUS_ACTION_DISMISS_CONFLICT = 18,
+	STATUS_ACTION_OPEN_AUTH_URL = 19,
+	STATUS_ACTION_COPY_AUTH_URL = 20
 };
 
 enum HeldOriginFilter {
@@ -793,12 +950,19 @@ class StatusWindow implements IApplicationWork {
 	private bool _progressPaused = false;
 	private string _currentPath = "";
 
-	// Dynamic recovery banner (Sign-in Required / Engine Stopped)
+	// Dynamic recovery banner (Sign-in Required / Engine Stopped + interactive OAuth URL banner)
 	private BorderedCard _recoveryCard;
 	private ILabel _recoveryText;
 	private ActionButton _recoveryButton;
+	private IPanel _authUrlDivider;
+	private ILabel _authUrlLabel;
+	private ActionButton _authOpenUrlBtn;
+	private ActionButton _authCopyUrlBtn;
 	private bool _showRecovery = false;
 	private bool _recoveryIsSignIn = false;
+	private bool _authInProgress = false;
+	private string _authUrl = "";
+	private string _authStatusMessage = "";
 
 	// Dynamic held deletions panel (framed card + SearchField + origin filter + fixed 5-col header + pooled 28 px rows + pagination + safe actions)
 	private ILabel _heldHeading;
@@ -933,6 +1097,10 @@ class StatusWindow implements IApplicationWork {
 
 	// State & background worker
 	private BackgroundJobExecutor? _worker = null;
+	private unsigned long long _nextJobGeneration = 1ULL;
+	private unsigned long long _latestRefreshGeneration = 0ULL;
+	private unsigned long long _activeAuthGeneration = 0ULL;
+	private Vector<string> _lastSubmittedArgv = [];
 	private ICallbackRegistration? _timer = null;
 	private ICallbackRegistration? _menuBarReg = null;
 	private StatusKeys _keys;
@@ -958,7 +1126,7 @@ class StatusWindow implements IApplicationWork {
 		}
 
 		DriveProgress progress = DriveProgress.read(runtime);
-		DriveUsage.apply(progress, FileSystem.readText(DriveUsage.file()));
+		DriveUsage.apply(progress, FileSystem.readText(DriveUsage.file(runtime)));
 		bool startHeld = progress.held;
 		double initW = startHeld ? 860.0 : 520.0;
 		double initH = startHeld ? 620.0 : 380.0;
@@ -1016,14 +1184,28 @@ class StatusWindow implements IApplicationWork {
 		self._progressCard.setVisible(false);
 		self._root.attach(self._progressCard.outer());
 
-		// Recovery banner
+		// Recovery banner + interactive clickable/copyable OAuth URL strip
 		self._recoveryCard = BorderedCard(StudioColors.redBannerBorder(), StudioColors.redBannerBg(), 8.0);
 		self._recoveryText = GUI.createLabel("");
 		self._recoveryText.setFont(12.5, false);
 		self._recoveryText.setWrapping(true);
 		self._recoveryButton = ActionButton("Sign In\u2026", "Sign in to Google Drive in your browser", ACTION_BUTTON_PRIMARY, 13.0, 92.0, 14.0);
+		self._authUrlDivider = GUI.createPanel(StudioColors.divider(), 0.0);
+		self._authUrlLabel = GUI.createLabel("");
+		self._authUrlLabel.setFont(11.0, false);
+		self._authUrlLabel.setSecondary(true);
+		self._authOpenUrlBtn = ActionButton("Open Link", "Open the Google sign-in page in your default browser", ACTION_BUTTON_SECONDARY, 11.5, 76.0, 10.0);
+		self._authCopyUrlBtn = ActionButton("Copy Link", "Copy the Google sign-in URL to your clipboard", ACTION_BUTTON_SECONDARY, 11.5, 76.0, 10.0);
+		self._authUrlDivider.setVisible(false);
+		self._authUrlLabel.setVisible(false);
+		self._authOpenUrlBtn.setVisible(false);
+		self._authCopyUrlBtn.setVisible(false);
 		self._recoveryCard.inner().attach(self._recoveryText);
 		self._recoveryCard.inner().attach(self._recoveryButton.view());
+		self._recoveryCard.inner().attach(self._authUrlDivider);
+		self._recoveryCard.inner().attach(self._authUrlLabel);
+		self._recoveryCard.inner().attach(self._authOpenUrlBtn.view());
+		self._recoveryCard.inner().attach(self._authCopyUrlBtn.view());
 		self._recoveryCard.setVisible(false);
 		self._root.attach(self._recoveryCard.outer());
 
@@ -1236,8 +1418,8 @@ class StatusWindow implements IApplicationWork {
 		self._conflictNoteLabel.setFont(11.5, false);
 		self._conflictNoteLabel.setSecondary(true);
 		self._conflictNoteLabel.setWrapping(true);
-		self._conflictRestoreBtn = ActionButton("Restore Item", "Restore this item from the surviving side", ACTION_BUTTON_PRIMARY, 12.0, 102.0, 12.0);
-		self._conflictApproveBtn = ActionButton("Allow Deletion", "Approve deleting this held item", ACTION_BUTTON_DESTRUCTIVE, 12.0, 110.0, 12.0);
+		self._conflictRestoreBtn = ActionButton("Restore Item", "Restore only this item from the surviving side", ACTION_BUTTON_PRIMARY, 12.0, 102.0, 12.0);
+		self._conflictApproveBtn = ActionButton("Allow Deletion\u2026", "Confirm before deleting only this held item", ACTION_BUTTON_DESTRUCTIVE, 12.0, 118.0, 12.0);
 		self._conflictDismissBtn = ActionButton("Close", "Close item detail (Esc)", ACTION_BUTTON_SECONDARY, 12.0, 64.0, 10.0);
 		self._conflictContent.attach(self._conflictTitle);
 		self._conflictContent.attach(self._conflictOriginPill.view());
@@ -1265,6 +1447,8 @@ class StatusWindow implements IApplicationWork {
 		self._conflictApproveBtn.bindHover(actions);
 		self._conflictDismissBtn.bindHover(actions);
 		self._recoveryButton.bindHover(actions);
+		self._authOpenUrlBtn.bindHover(actions);
+		self._authCopyUrlBtn.bindHover(actions);
 		self._filterAll.bindHover(actions);
 		self._filterHere.bindHover(actions);
 		self._filterDrive.bindHover(actions);
@@ -1290,6 +1474,8 @@ class StatusWindow implements IApplicationWork {
 		self._heldSearch.onSearch(HeldSearchHandler(self), actions);
 
 		self._recoveryButton.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_SIGN_IN), actions);
+		self._authOpenUrlBtn.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_OPEN_AUTH_URL), actions);
+		self._authCopyUrlBtn.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_COPY_AUTH_URL), actions);
 		self._filterAll.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_FILTER_ALL), actions);
 		self._filterHere.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_FILTER_HERE), actions);
 		self._filterDrive.button().onAction(StatusButtonDispatch(self, STATUS_ACTION_FILTER_DRIVE), actions);
@@ -1327,7 +1513,7 @@ class StatusWindow implements IApplicationWork {
 		self.applyState(progress, initialHeldText, initialEntries, true);
 
 		// Kick off usage walk asynchronously off the UI thread (zero constructor stall).
-		self.submitCommand("drive usage --save > /dev/null 2>&1");
+		self.submitArgv("drive", ["usage", "--save", "--runtime", self._runtime]);
 	}
 
 	private ILabel makeHeaderLabel(string title) {
@@ -1529,38 +1715,212 @@ class StatusWindow implements IApplicationWork {
 		self._keptToggleCard.setColors(StudioColors.cardBorder(), hovered ? StudioColors.rowHover() : StudioColors.card());
 	}
 
-	private void submitCommand(string command) {
+	private unsigned long long allocateGeneration() {
+		unsigned long long gen = self._nextJobGeneration;
+		self._nextJobGeneration = self._nextJobGeneration + 1ULL;
+		if (self._nextJobGeneration == 0ULL) { self._nextJobGeneration = 1ULL; }
+		return gen;
+	}
+
+	public unsigned long long latestRefreshGeneration() { return self._latestRefreshGeneration; }
+
+	public bool shouldApplyRefreshGeneration(unsigned long long gen) { return gen != 0ULL && gen == self._latestRefreshGeneration; }
+
+	public Vector<string> lastSubmittedArgv() { return self._lastSubmittedArgv.copy(); }
+
+	public string authUrl() { return self._authUrl; }
+
+	public string authStatusMessage() { return self._authStatusMessage; }
+
+	public bool isAuthInProgress() { return self._authInProgress; }
+
+	public int contextScopePendingCount() { return self._contextScope.pendingCount(); }
+
+	private void submitArgv(string executable, Vector<string> arguments) {
+		Vector<string> recorded = [executable];
+		for arg in arguments { recorded.push(arg); }
+		self._lastSubmittedArgv = recorded;
 		if (!self._enableCommands) { return; }
 		BackgroundJobExecutor? worker = self._worker;
 		if (worker == null) { return; }
-		worker.submit(BackgroundJobGeneration(1ULL), DriveStatusWork.forCommand(command), runDriveStatusJob);
+		worker.submit(BackgroundJobGeneration(self.allocateGeneration()), DriveStatusWork.forArgv(executable, arguments), runDriveStatusJob);
+	}
+
+	private void submitWork(DriveStatusWork work) {
+		if (!self._enableCommands) { return; }
+		BackgroundJobExecutor? worker = self._worker;
+		if (worker == null) { return; }
+		worker.submit(BackgroundJobGeneration(self.allocateGeneration()), work, runDriveStatusJob);
 	}
 
 	public void triggerImmediateRefresh() {
 		if (!self._enableCommands) { return; }
 		BackgroundJobExecutor? worker = self._worker;
-		if (worker == null || self._refreshInFlight) { return; }
+		if (worker == null) { return; }
+		if (self._refreshInFlight && self._latestRefreshGeneration != 0ULL) {
+			worker.cancelGeneration(BackgroundJobGeneration(self._latestRefreshGeneration));
+		}
+		unsigned long long gen = self.allocateGeneration();
+		self._latestRefreshGeneration = gen;
 		self._refreshInFlight = true;
-		BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(1ULL), DriveStatusWork.forRefresh(self._runtime, self._showHeld, false), runDriveStatusJob);
+		BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(gen), DriveStatusWork.forRefresh(self._runtime, self._showHeld, false), runDriveStatusJob);
 		if (submitted.kind != BACKGROUND_JOB_SUBMITTED) { self._refreshInFlight = false; }
+	}
+
+	private void refreshRecoveryBanner() {
+		bool showAuthStrip = self._recoveryIsSignIn && !self._authUrl.isEmpty();
+		self._authUrlDivider.setVisible(showAuthStrip);
+		self._authUrlLabel.setVisible(showAuthStrip);
+		self._authOpenUrlBtn.setVisible(showAuthStrip);
+		self._authCopyUrlBtn.setVisible(showAuthStrip);
+		if (showAuthStrip) {
+			self._authUrlLabel.setText(self._authUrl);
+			self._authOpenUrlBtn.setToolTip(f"Open in browser: {self._authUrl}");
+			self._authCopyUrlBtn.setToolTip(f"Copy sign-in URL: {self._authUrl}");
+		}
+		if (self._showRecovery) {
+			if (self._recoveryIsSignIn) {
+				if (!self._authStatusMessage.isEmpty()) {
+					self._recoveryText.setText(self._authStatusMessage);
+				} else {
+					self._recoveryText.setText("Sign in again in your browser to resume syncing.");
+				}
+				if (self._authInProgress) {
+					self._recoveryButton.setTitle("Cancel Sign-In");
+					self._recoveryButton.setToolTip("Cancel waiting for browser sign-in");
+					self._recoveryButton.setStyle(ACTION_BUTTON_SECONDARY);
+				} else {
+					self._recoveryButton.setTitle("Sign In\u2026");
+					self._recoveryButton.setToolTip("Open your browser to sign in to Google Drive again");
+					self._recoveryButton.setStyle(ACTION_BUTTON_PRIMARY);
+				}
+			} else {
+				self._recoveryText.setText("The background sync service is stopped. Start the service or reopen Google Drive, then check status.");
+				self._recoveryButton.setTitle("Check Status");
+				self._recoveryButton.setToolTip("Check sync engine status now");
+				self._recoveryButton.setStyle(ACTION_BUTTON_SECONDARY);
+			}
+		}
+	}
+
+	public void cancelInteractiveSignIn() {
+		if (!self._authInProgress) { return; }
+		BackgroundJobExecutor? worker = self._worker;
+		if (worker != null && self._activeAuthGeneration != 0ULL) {
+			worker.cancelGeneration(BackgroundJobGeneration(self._activeAuthGeneration));
+		}
+		self._activeAuthGeneration = 0ULL;
+		self._authInProgress = false;
+		self._authUrl = "";
+		self._authStatusMessage = "Sign-in cancelled. Click Sign In\u2026 to try again.";
+		self.refreshRecoveryBanner();
+		self.layout(self._windowW, self._windowH);
+	}
+
+	public bool beginInteractiveSignIn(DriveCredentials client, string savePath, string tokenUrl = "https://oauth2.googleapis.com/token", bool launchBrowser = true, int preferredPort = 53683, int waitSeconds = 300, bool allowLocalHttp = false) {
+		if (self._authInProgress) { self.cancelInteractiveSignIn(); }
+		Vector<string> scopes = ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/pubsub"];
+		LoginSession? started = null;
+		try {
+			started = LoginSession.start(client, scopes, preferredPort, tokenUrl, true);
+		} catch (string error) {
+			self._authInProgress = false;
+			self._authUrl = "";
+			self._authStatusMessage = f"Could not start sign-in listener: {error}";
+			self.refreshRecoveryBanner();
+			self.layout(self._windowW, self._windowH);
+			return false;
+		}
+		LoginSession session = started;
+		self._authInProgress = true;
+		self._authUrl = session.url;
+		self._authStatusMessage = "Waiting for Google sign-in in your browser\u2026 Use Open Link or Copy Link if the browser did not open.";
+		self.refreshRecoveryBanner();
+		self.layout(self._windowW, self._windowH);
+		BackgroundJobExecutor? worker = self._worker;
+		if (self._enableCommands && worker != null) {
+			unsigned long long gen = self.allocateGeneration();
+			self._activeAuthGeneration = gen;
+			BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(gen), DriveStatusWork.forAuth(self._runtime, session, savePath, launchBrowser, waitSeconds, allowLocalHttp), runDriveStatusJob);
+			if (submitted.kind != BACKGROUND_JOB_SUBMITTED) {
+				session.stop();
+				self._authInProgress = false;
+				self._activeAuthGeneration = 0ULL;
+				self._authStatusMessage = "Could not schedule sign-in worker; try again.";
+				self.refreshRecoveryBanner();
+				self.layout(self._windowW, self._windowH);
+				return false;
+			}
+		} else {
+			session.stop();
+		}
+		return true;
+	}
+
+	public bool startInteractiveSignIn() {
+		if (self._authInProgress) {
+			self.cancelInteractiveSignIn();
+			return false;
+		}
+		string home = Environment.get("HOME", "");
+		string credPath = Environment.get("DRIVE_CREDENTIALS", f"{home}/.config/drive/credentials.json");
+		string clientPath = Environment.get("DRIVE_CLIENT", "");
+		string tokenUrl = Environment.get("DRIVE_TOKEN_URL", "https://oauth2.googleapis.com/token");
+		bool allowLocalHttp = Transport.isLoopbackHttpUrl(tokenUrl);
+		BackgroundJobExecutor? worker = self._worker;
+		if (!self._enableCommands || worker == null) {
+			self._authUrl = "";
+			self._authInProgress = false;
+			self._authStatusMessage = "Sign-in is disabled in preview mode.";
+			self.refreshRecoveryBanner();
+			self.layout(self._windowW, self._windowH);
+			return false;
+		}
+		self._authInProgress = true;
+		self._authUrl = "";
+		self._authStatusMessage = "Preparing Google sign-in\u2026";
+		self.refreshRecoveryBanner();
+		self.layout(self._windowW, self._windowH);
+		unsigned long long gen = self.allocateGeneration();
+		self._activeAuthGeneration = gen;
+		DriveStatusWork startWork = DriveStatusWork.forAuthStart(self._runtime, clientPath, credPath, tokenUrl, true, 53683, 300, allowLocalHttp);
+		BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(gen), startWork, runDriveStatusJob);
+		if (submitted.kind != BACKGROUND_JOB_SUBMITTED) {
+			self._authInProgress = false;
+			self._activeAuthGeneration = 0ULL;
+			self._authStatusMessage = "Could not schedule sign-in worker; try again.";
+			self.refreshRecoveryBanner();
+			self.layout(self._windowW, self._windowH);
+			return false;
+		}
+		return true;
 	}
 
 	public void performAction(StatusActionKind action) {
 		if (action == STATUS_ACTION_OPEN_MOUNT) {
-			self.submitCommand(DrivePlatform.openFolderCommand(self._mount));
+			self.submitWork(DriveStatusWork.forOpenFolder(self._mount));
 		} else if (action == STATUS_ACTION_CLOSE) {
 			self._window.close();
 		} else if (action == STATUS_ACTION_TOGGLE_PAUSE) {
 			if (!self.canTogglePause(self._current)) { return; }
-			self.submitCommand("if drive progress | grep -q '^paused yes'; then drive unpause; else drive pause; fi > /dev/null 2>&1");
+			self.submitWork(DriveStatusWork.forTogglePause(self._runtime));
 		} else if (action == STATUS_ACTION_REFRESH) {
 			self.triggerImmediateRefresh();
 		} else if (action == STATUS_ACTION_SIGN_IN) {
-			if (self._recoveryIsSignIn) { self.submitCommand("drive auth > /dev/null 2>&1"); }
+			if (self._recoveryIsSignIn) { self.startInteractiveSignIn(); }
 			else { self.triggerImmediateRefresh(); }
+		} else if (action == STATUS_ACTION_OPEN_AUTH_URL) {
+			if (!self._authUrl.isEmpty()) { self.submitWork(DriveStatusWork.forOpenUrl(self._authUrl)); }
+		} else if (action == STATUS_ACTION_COPY_AUTH_URL) {
+			if (!self._authUrl.isEmpty()) {
+				self.submitWork(DriveStatusWork.forCopyText(self._authUrl));
+				self._authStatusMessage = "Sign-in URL copied to clipboard. Paste it into your browser to finish signing in.";
+				self.refreshRecoveryBanner();
+				self.layout(self._windowW, self._windowH);
+			}
 		} else if (action == STATUS_ACTION_KEEP_LOCAL) {
 			if (self._heldLocalCount <= 0) { return; }
-			self.submitCommand("drive keep > /dev/null 2>&1");
+			self.submitArgv("drive", ["keep", "--runtime", self._runtime]);
 		} else if (action == STATUS_ACTION_ALLOW_DELETIONS) {
 			self.confirmAllowDeletions();
 		} else if (action == STATUS_ACTION_PREV_HELD_PAGE) {
@@ -1583,7 +1943,7 @@ class StatusWindow implements IApplicationWork {
 		} else if (action == STATUS_ACTION_RESTORE_SELECTED) {
 			self.restoreSelectedHeld();
 		} else if (action == STATUS_ACTION_APPROVE_SELECTED) {
-			self.approveSelectedHeld();
+			self.confirmApproveSelectedHeld();
 		} else if (action == STATUS_ACTION_DISMISS_CONFLICT) {
 			self.dismissConflictDetail();
 		}
@@ -1778,15 +2138,30 @@ class StatusWindow implements IApplicationWork {
 	public bool restoreSelectedHeld() {
 		string path = self._selectedHeldPath;
 		if (!self._showHeld || path.isEmpty()) { return false; }
-		self.submitCommand("drive keep > /dev/null 2>&1");
+		self.submitArgv("drive", ["keep-item", "--runtime", self._runtime, path]);
 		self.removeHeldEntryByPath(path);
 		return true;
+	}
+
+	private @ui(blocking) void confirmApproveSelectedHeld() {
+		string path = self._selectedHeldPath;
+		if (!self._showHeld || path.isEmpty()) { return; }
+		bool isLocal = false;
+		for entry in self._heldEntries {
+			if (entry.path == path) {
+				isLocal = entry.isLocal();
+				break;
+			}
+		}
+		string detail = isLocal ? f"This will move only \"{path}\" to Google Drive trash. Other held items will stay paused." : f"This will remove only \"{path}\" from this computer. Other held items will stay paused.";
+		int chosen = self._window.confirm(f"Allow deletion of \"{path}\"?", detail, ["Cancel", "Allow Deletion"]);
+		if (chosen == 1) { self.approveSelectedHeld(); }
 	}
 
 	public bool approveSelectedHeld() {
 		string path = self._selectedHeldPath;
 		if (!self._showHeld || path.isEmpty()) { return false; }
-		self.submitCommand("drive resume > /dev/null 2>&1");
+		self.submitArgv("drive", ["allow-delete-item", "--runtime", self._runtime, path]);
 		self.removeHeldEntryByPath(path);
 		return true;
 	}
@@ -1836,29 +2211,31 @@ class StatusWindow implements IApplicationWork {
 			breakdown = ".";
 		}
 		int chosen = self._window.confirm(f"Allow {countText}?", f"This will carry out {countText}{scopeNote}{breakdown} Cancel keeps everything untouched.", ["Cancel", HeldList.allowConfirmAction(total)]);
-		if (chosen == 1) { self.submitCommand("drive resume > /dev/null 2>&1"); }
+		if (chosen == 1) { self.submitArgv("drive", ["resume", "--runtime", self._runtime]); }
 	}
 
 	public void openKeptFolder(string pinPath) {
 		string target = pinPath.isEmpty() ? self._mount : f"{self._mount}/{pinPath}";
-		self.submitCommand(DrivePlatform.openFolderCommand(target));
+		self.submitWork(DriveStatusWork.forOpenFolder(target));
 	}
 
 	public void copyKeptFolderPath(string pinPath) {
 		string target = pinPath.isEmpty() ? self._mount : f"{self._mount}/{pinPath}";
-		self.submitCommand(DrivePlatform.copyTextCommand(target));
+		self.submitWork(DriveStatusWork.forCopyText(target));
 	}
 
 	public @ui(blocking) void confirmUnpinFolder(string pinPath) {
 		if (pinPath.isEmpty()) { return; }
 		int chosen = self._window.confirm(f"Stop Keeping \"{pinPath}\" Offline?", "Google Drive will keep your files in the cloud and download them on demand when opened. Existing local copies may be reclaimed to free disk space.", ["Cancel", "Stop Keeping Offline"]);
 		if (chosen == 1) {
-			self.submitCommand("drive unpin " + ShellWords.quote(pinPath) + " > /dev/null 2>&1");
+			self.submitArgv("drive", ["unpin", "--runtime", self._runtime, pinPath]);
 		}
 	}
 
 	public void showKeptContextMenu(KeptRowView row, double x, double y) {
 		if (!GUI.hasNativeContextMenus()) { return; }
+		self._contextScope.cancel();
+		self._contextScope = CallbackScope();
 		string pinPath = row.pinPath();
 		var menu = Menu().add(1, "Open Folder", row.isHere()).add(2, "Copy Path", true);
 		if (!pinPath.isEmpty()) {
@@ -2045,7 +2422,6 @@ class StatusWindow implements IApplicationWork {
 			grewPool = true;
 		}
 		if (grewPool) {
-			for row in self._heldRowPool { row.clearBound(); }
 			arrangeAllVisible = true;
 		}
 
@@ -2269,20 +2645,12 @@ class StatusWindow implements IApplicationWork {
 		// Recovery banner for Sign-in Required and Engine Stopped
 		self._showRecovery = !progress.running || progress.signInRefused;
 		self._recoveryIsSignIn = progress.running && progress.signInRefused;
-		self._recoveryCard.setVisible(self._showRecovery);
-		if (self._showRecovery) {
-			if (self._recoveryIsSignIn) {
-				self._recoveryText.setText("Sign in again in your browser to resume syncing.");
-				self._recoveryButton.setTitle("Sign In\u2026");
-				self._recoveryButton.setToolTip("Open your browser to sign in to Google Drive again");
-				self._recoveryButton.setStyle(ACTION_BUTTON_PRIMARY);
-			} else {
-				self._recoveryText.setText("The background sync service is stopped. Start the service or reopen Google Drive, then check status.");
-				self._recoveryButton.setTitle("Check Status");
-				self._recoveryButton.setToolTip("Check sync engine status now");
-				self._recoveryButton.setStyle(ACTION_BUTTON_SECONDARY);
-			}
+		if (!self._recoveryIsSignIn && !self._authInProgress) {
+			self._authUrl = "";
+			self._authStatusMessage = "";
 		}
+		self._recoveryCard.setVisible(self._showRecovery);
+		self.refreshRecoveryBanner();
 
 		// Kept folders card: honest muted styling on Paused as well as Stopped / Sign-in Required
 		if (!progress.running || progress.signInRefused) { self._keptMode = KEPT_MODE_STALE; }
@@ -2368,6 +2736,7 @@ class StatusWindow implements IApplicationWork {
 	public void onWindowResized(double width, double height) {
 		if (self._inProgrammaticResize) { return; }
 		self._userResized = true;
+		if (Math.absDouble(width - self._windowW) < 0.01 && Math.absDouble(height - self._windowH) < 0.01) { return; }
 		self._windowW = width;
 		self._windowH = height;
 		self.layout(width, height);
@@ -2403,12 +2772,14 @@ class StatusWindow implements IApplicationWork {
 			y += 12.0 + progH;
 		}
 
-		// Recovery banner
+		// Recovery banner (+ interactive OAuth URL strip when signing in)
 		if (self._showRecovery) {
 			double btnW = self._recoveryButton.fittingWidth();
 			double textW = Math.maxDouble(140.0, contentW - 26.0 - btnW - 12.0);
 			double textH = PathFormat.measureWrappedHeight(self._recoveryText, textW, 18.0);
-			double bannerH = Math.maxDouble(54.0, textH + 24.0);
+			double topRowH = Math.maxDouble(52.0, textH + 22.0);
+			bool showAuthStrip = self._recoveryIsSignIn && !self._authUrl.isEmpty();
+			double bannerH = showAuthStrip ? (topRowH + 1.0 + 38.0 + 2.0) : Math.maxDouble(54.0, textH + 24.0);
 			y += 12.0 + bannerH;
 		}
 
@@ -2504,18 +2875,32 @@ class StatusWindow implements IApplicationWork {
 			y += progH;
 		}
 
-		// 2b. Recovery Banner
+		// 2b. Recovery Banner (+ interactive OAuth URL strip when signing in)
 		if (self._showRecovery) {
 			y += compact ? 10.0 : 12.0;
 			double btnW = self._recoveryButton.fittingWidth();
 			double innerW = Math.maxDouble(120.0, contentW - 2.0);
 			double textW = Math.maxDouble(140.0, innerW - 24.0 - btnW - 12.0);
 			double textH = PathFormat.measureWrappedHeight(self._recoveryText, textW, 18.0);
-			double bannerH = Math.maxDouble(54.0, textH + 24.0);
+			bool showAuthStrip = self._recoveryIsSignIn && !self._authUrl.isEmpty();
+			double topInnerH = Math.maxDouble(52.0, textH + 22.0);
+			double bannerH = showAuthStrip ? (topInnerH + 1.0 + 38.0 + 2.0) : Math.maxDouble(54.0, textH + 24.0);
 			self._recoveryCard.arrange(pad, y, contentW, bannerH);
-			double innerH = bannerH - 2.0;
-			self._recoveryText.arrange(12.0, Math.floorDouble((innerH - textH) / 2.0), textW, textH);
-			self._recoveryButton.arrange(innerW - 12.0 - btnW, Math.floorDouble((innerH - 30.0) / 2.0), btnW, 30.0);
+			double headerAreaH = showAuthStrip ? topInnerH : (bannerH - 2.0);
+			self._recoveryText.arrange(12.0, Math.floorDouble((headerAreaH - textH) / 2.0), textW, textH);
+			self._recoveryButton.arrange(innerW - 12.0 - btnW, Math.floorDouble((headerAreaH - 30.0) / 2.0), btnW, 30.0);
+			if (showAuthStrip) {
+				self._authUrlDivider.arrange(12.0, topInnerH, Math.maxDouble(40.0, innerW - 24.0), 1.0);
+				double stripY = topInnerH + 1.0;
+				double copyW = self._authCopyUrlBtn.fittingWidth();
+				double openW = self._authOpenUrlBtn.fittingWidth();
+				double copyX = innerW - 12.0 - copyW;
+				double openX = copyX - 6.0 - openW;
+				self._authCopyUrlBtn.arrange(copyX, stripY + 6.0, copyW, 26.0);
+				self._authOpenUrlBtn.arrange(openX, stripY + 6.0, openW, 26.0);
+				double urlW = Math.maxDouble(60.0, openX - 20.0);
+				self._authUrlLabel.arrange(12.0, stripY + 11.0, urlW, 16.0);
+			}
 			y += bannerH;
 		}
 
@@ -2881,15 +3266,73 @@ class StatusWindow implements IApplicationWork {
 		if (worker != null) { worker.close(BACKGROUND_JOBS_CANCEL_PENDING); }
 	}
 
+	public void pollWorker() { self.drainWorker(); }
+
 	private void drainWorker() {
 		BackgroundJobExecutor? worker = self._worker;
 		if (worker == null) { return; }
 		while (true) {
 			BackgroundJobPoll polled = worker.poll();
 			if (polled.kind != BACKGROUND_JOB_POLL_READY || polled.completion == null) { break; }
-			DriveStatusWork job = (DriveStatusWork)polled.completion.work();
+			BackgroundJobCompletion completion = polled.completion;
+			unsigned long long gen = completion.ticket.generation().value();
+			DriveStatusWork job = (DriveStatusWork)completion.work();
+			if (job.kind == DRIVE_STATUS_JOB_AUTH_START) {
+				if (gen != self._activeAuthGeneration) {
+					LoginSession? stale = job.authSession;
+					if (stale != null) { stale.stop(); }
+					continue;
+				}
+				if (completion.kind == BACKGROUND_JOB_COMPLETED && job.authSucceeded && job.authSession != null) {
+					LoginSession startedSession = job.authSession;
+					self._authUrl = job.authUrl;
+					self._authStatusMessage = "Waiting for Google sign-in in your browser\u2026 Use Open Link or Copy Link if the browser did not open.";
+					self.refreshRecoveryBanner();
+					self.layout(self._windowW, self._windowH);
+					unsigned long long waitGen = self.allocateGeneration();
+					self._activeAuthGeneration = waitGen;
+					// Browser was already launched during AUTH_START; AUTH only polls callback and exchanges the code.
+					BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(waitGen), DriveStatusWork.forAuth(self._runtime, startedSession, job.authSavePath, false, job.authWaitSeconds, job.authAllowLocalHttp), runDriveStatusJob);
+					if (submitted.kind != BACKGROUND_JOB_SUBMITTED) {
+						startedSession.stop();
+						self._activeAuthGeneration = 0ULL;
+						self._authInProgress = false;
+						self._authStatusMessage = "Could not schedule sign-in completion worker; try again.";
+						self.refreshRecoveryBanner();
+						self.layout(self._windowW, self._windowH);
+					}
+				} else if (completion.kind != BACKGROUND_JOB_CANCELLED) {
+					LoginSession? failedSession = job.authSession;
+					if (failedSession != null) { failedSession.stop(); }
+					self._activeAuthGeneration = 0ULL;
+					self._authInProgress = false;
+					self._authUrl = "";
+					self._authStatusMessage = job.authError.isEmpty() ? "Could not start Google sign-in. Try again." : job.authError;
+					self.refreshRecoveryBanner();
+					self.layout(self._windowW, self._windowH);
+				}
+				continue;
+			}
+			if (job.kind == DRIVE_STATUS_JOB_AUTH) {
+				if (gen != self._activeAuthGeneration) { continue; }
+				self._activeAuthGeneration = 0ULL;
+				self._authInProgress = false;
+				if (completion.kind == BACKGROUND_JOB_COMPLETED && job.authSucceeded) {
+					self._authUrl = "";
+					self._authStatusMessage = "Signed in to Google Drive. Reconnecting\u2026";
+					self.refreshRecoveryBanner();
+					self.layout(self._windowW, self._windowH);
+					self.triggerImmediateRefresh();
+				} else if (completion.kind != BACKGROUND_JOB_CANCELLED) {
+					self._authStatusMessage = job.authError.isEmpty() ? "Sign-in did not complete. Try again." : f"Sign-in failed: {job.authError}";
+					self.refreshRecoveryBanner();
+					self.layout(self._windowW, self._windowH);
+				}
+				continue;
+			}
 			if (job.kind != DRIVE_STATUS_JOB_REFRESH) { continue; }
-			self._refreshInFlight = false;
+			if (gen >= self._latestRefreshGeneration) { self._refreshInFlight = false; }
+			if (!self.shouldApplyRefreshGeneration(gen) || completion.kind != BACKGROUND_JOB_COMPLETED) { continue; }
 			DriveProgress? progress = job.progress;
 			if (progress != null) { self.applyState(progress, job.heldText, job.entries, true); }
 		}
@@ -2900,14 +3343,17 @@ class StatusWindow implements IApplicationWork {
 			GUI.requestQuit();
 			return;
 		}
+		self._contextScope.pollCompletion();
 		self.drainWorker();
 		BackgroundJobExecutor? worker = self._worker;
 		if (worker != null && !self._refreshInFlight) {
 			bool loadHeld = self._showHeld || self._current.held;
 			bool triggerHeld = loadHeld && self._ticks % 20 == 0;
 			self._ticks++;
+			unsigned long long gen = self.allocateGeneration();
+			self._latestRefreshGeneration = gen;
 			self._refreshInFlight = true;
-			BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(1ULL), DriveStatusWork.forRefresh(self._runtime, loadHeld, triggerHeld), runDriveStatusJob);
+			BackgroundJobSubmit submitted = worker.submit(BackgroundJobGeneration(gen), DriveStatusWork.forRefresh(self._runtime, loadHeld, triggerHeld), runDriveStatusJob);
 			if (submitted.kind != BACKGROUND_JOB_SUBMITTED) { self._refreshInFlight = false; }
 		}
 		self._timer = GUI.postAfter(1.0, self);

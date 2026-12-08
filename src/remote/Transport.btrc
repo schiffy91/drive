@@ -16,15 +16,20 @@ class TransportResponse {
 
 // A transfer that goes on beside its caller: the curl that carries it, and the files its answer comes in.
 class TransportFlight {
-    public BackgroundProcess process;
+    public BackgroundProcess? process = null;
+    public string rejectedError = "";
     public string request = "";
     public string headerFile = "";
     public string bodyFile = "";
     public string statusFile = "";
     public string errorFile = "";
+    public string tailRcFile = "";
     public Vector<string> paths = [];
 
-    public TransportFlight(BackgroundProcess process) { self.process = process; }
+    public TransportFlight(BackgroundProcess? process = null, string rejectedError = "") {
+        self.process = process;
+        self.rejectedError = rejectedError;
+    }
 }
 
 class Transport {  // one curl process per request
@@ -32,15 +37,39 @@ class Transport {  // one curl process per request
     private int sequence = 0;
     public int timeoutSeconds = 120;
     public int stallSeconds = 60;  // a transfer may stall this long
+    public bool allowLocalHttp = false;  // production strictly requires HTTPS; only explicit local test harnesses opt in
+    public string allowedHttpOrigin = "";  // optional explicit test-harness HTTP origin (e.g. isolated VM host)
 
     public Transport(string scratch) {
         self.scratch = scratch;
-        FileSystem.mkdirp(scratch);
+        FileSystem.mkdirp(scratch, 0o700);
+        FileSystem.chmod(scratch, 0o700);
     }
 
     private string temporary(string kind) {
         self.sequence++;
         return f"{self.scratch}/{kind}-{self.sequence}";
+    }
+
+    class bool isLoopbackHttpUrl(string url) {
+        return url.startsWith("http://127.0.0.1:") || url.startsWith("http://127.0.0.1/");
+    }
+
+    public bool isUrlAllowed(string url) {
+        if (url == null || url.isEmpty()) { return false; }
+        if (url.startsWith("https://")) { return true; }
+        if (!self.allowLocalHttp) { return false; }
+        if (Transport.isLoopbackHttpUrl(url)) { return true; }
+        if (!self.allowedHttpOrigin.isEmpty() && (url == self.allowedHttpOrigin || url.startsWith(self.allowedHttpOrigin + "/"))) { return true; }
+        return false;
+    }
+
+    private bool needsHttpProto(Vector<string> urls) {
+        if (!self.allowLocalHttp) { return false; }
+        for url in urls {
+            if (url.startsWith("http://")) { return true; }
+        }
+        return false;
     }
 
     class string quoted(string value) { return value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t"); }  // as curl's config files escape
@@ -54,17 +83,26 @@ class Transport {  // one curl process per request
         return path;
     }
 
-    private Vector<string> arguments(string method, string request, string headerFile) {
-        return ["-sS", "--proto", "=http,https", "--request", method, "--dump-header", headerFile, "--write-out", "%{http_code}", "--header", "Expect:", "--config", request];  // Expect: send bodies at once, without asking first
+    private Vector<string> arguments(string method, string request, string headerFile, bool useHttpProto) {
+        string proto = useHttpProto ? "=http,https" : "=https";
+        return ["-sS", "--fail-with-body", "--proto", proto, "--proto-redir", proto, "--request", method, "--dump-header", headerFile, "--write-out", "%{http_code}", "--header", "Expect:", "--config", request];  // Expect: send bodies at once, without asking first
+    }
+
+    private TransportResponse rejected(string url) {
+        TransportResponse response = TransportResponse();
+        response.error = f"Refused non-HTTPS URL: {url}";
+        return response;
     }
 
     private TransportResponse finish(ExecResult ran, string request, string headerFile, string bodyFile, bool keepBody) {
         TransportResponse response = TransportResponse();
-        if (ran.code != 0) {
-            response.error = ran.wasTimedOut() ? "the request timed out" : f"curl failed ({ran.code}): {ran.stderr().trim()}";
-        } else {
-            response.status = ran.stdout().trim().toInt();
+        int httpStatus = ran.stdout().trim().toInt();
+        // With --fail-with-body, curl exits with code 22 on HTTP >= 400 while still writing the response body and status.
+        if (ran.code == 0 || (ran.code == 22 && httpStatus >= 400)) {
+            response.status = httpStatus;
             if (response.status == 0) { response.error = "curl reported no HTTP status"; }
+        } else {
+            response.error = ran.wasTimedOut() ? "the request timed out" : f"curl failed ({ran.code}): {ran.stderr().trim()}";
         }
         for line in Strings.split(FileSystem.readText(headerFile), "\n") {
             string text = line.trim();
@@ -80,10 +118,12 @@ class Transport {  // one curl process per request
     }
 
     public TransportResponse send(string method, string url, Vector<string> headers, string body = "") {
+        if (!self.isUrlAllowed(url)) { return self.rejected(url); }
         string headerFile = self.temporary("headers");
         string bodyFile = self.temporary("body");
-        string request = self.sealed([url], headers);
-        Vector<string> arguments = self.arguments(method, request, headerFile);
+        Vector<string> urls = [url];
+        string request = self.sealed(urls, headers);
+        Vector<string> arguments = self.arguments(method, request, headerFile, self.needsHttpProto(urls));
         arguments.push("--max-time");
         arguments.push(Strings.fromInt(self.timeoutSeconds));
         arguments.push("--output");
@@ -97,9 +137,11 @@ class Transport {  // one curl process per request
     }
 
     public TransportFlight beginDownload(string url, Vector<string> headers, string path) {
+        if (!self.isUrlAllowed(url)) { return TransportFlight(null, f"Refused non-HTTPS URL: {url}"); }
         string headerFile = self.temporary("headers");
-        string request = self.sealed([url], headers);
-        Vector<string> arguments = self.arguments("GET", request, headerFile);
+        Vector<string> urls = [url];
+        string request = self.sealed(urls, headers);
+        Vector<string> arguments = self.arguments("GET", request, headerFile, self.needsHttpProto(urls));
         arguments.push("--speed-limit");
         arguments.push("1");
         arguments.push("--speed-time");
@@ -108,7 +150,8 @@ class Transport {  // one curl process per request
         arguments.push(path);
         string statusFile = self.temporary("status");
         string errorFile = self.temporary("errors");
-        Vector<string> script = ["-c", "status=$1; errors=$2; shift 2; curl \"$@\" > \"$status\" 2> \"$errors\"", "sh", statusFile, errorFile];
+        // `exec curl` replaces sh directly so stop()/abandon() terminates curl itself with zero orphans.
+        Vector<string> script = ["-c", "umask 077; status=$1; errors=$2; shift 2; exec curl \"$@\" > \"$status\" 2> \"$errors\"", "sh", statusFile, errorFile];
         script.extend(arguments);
         TransportFlight flight = TransportFlight(BackgroundProcess.start("sh", script, killOnDrop=true));
         flight.request = request;
@@ -120,7 +163,14 @@ class Transport {  // one curl process per request
     }
 
     public TransportResponse landedDownload(TransportFlight flight) {
-        int code = flight.process.wait();
+        BackgroundProcess? proc = flight.process;
+        if (proc == null) {
+            TransportResponse refused = TransportResponse();
+            refused.error = flight.rejectedError.isEmpty() ? "transfer was not started" : flight.rejectedError;
+            return refused;
+        }
+        int code = proc.wait();
+        flight.process = null;
         string status = FileSystem.exists(flight.statusFile) ? FileSystem.readText(flight.statusFile) : "";
         string errors = FileSystem.exists(flight.errorFile) ? FileSystem.readText(flight.errorFile) : "";
         FileSystem.removeIfExists(flight.statusFile);
@@ -135,7 +185,15 @@ class Transport {  // one curl process per request
     // Several whole files at once, beside the caller. The status of each, in the order given;
     // 0 for one that got no answer. A file is only to be trusted when its status says so.
     public TransportFlight beginDownloadSeveral(Vector<string> urls, Vector<string> headers, Vector<string> paths) {
-        Vector<string> arguments = ["-sS", "--proto", "=http,https", "--parallel", "--parallel-max", Strings.fromInt(urls.length), "--write-out", "%{http_code} %{filename_effective}\n", "--speed-limit", "1", "--speed-time", Strings.fromInt(self.stallSeconds)];
+        for url in urls {
+            if (!self.isUrlAllowed(url)) {
+                TransportFlight refused = TransportFlight(null, f"Refused non-HTTPS URL: {url}");
+                refused.paths = paths;
+                return refused;
+            }
+        }
+        string proto = self.needsHttpProto(urls) ? "=http,https" : "=https";
+        Vector<string> arguments = ["-sS", "--fail-with-body", "--proto", proto, "--proto-redir", proto, "--parallel", "--parallel-max", Strings.fromInt(urls.length), "--write-out", "%{http_code} %{filename_effective}\n", "--speed-limit", "1", "--speed-time", Strings.fromInt(self.stallSeconds)];
         string request = self.sealed(urls, headers);
         arguments.push("--config");
         arguments.push(request);
@@ -145,7 +203,7 @@ class Transport {  // one curl process per request
         }
         string statusFile = self.temporary("status");
         string errorFile = self.temporary("errors");
-        Vector<string> script = ["-c", "status=$1; errors=$2; shift 2; curl \"$@\" > \"$status\" 2> \"$errors\"", "sh", statusFile, errorFile];
+        Vector<string> script = ["-c", "umask 077; status=$1; errors=$2; shift 2; exec curl \"$@\" > \"$status\" 2> \"$errors\"", "sh", statusFile, errorFile];
         script.extend(arguments);
         TransportFlight flight = TransportFlight(BackgroundProcess.start("sh", script, killOnDrop=true));
         flight.request = request;
@@ -156,7 +214,14 @@ class Transport {  // one curl process per request
     }
 
     public Vector<int> landedDownloadSeveral(TransportFlight flight) {
-        flight.process.wait();
+        BackgroundProcess? proc = flight.process;
+        if (proc == null) {
+            Vector<int> zeros = [];
+            for path in flight.paths { zeros.push(0); }
+            return zeros;
+        }
+        proc.wait();
+        flight.process = null;
         string out = FileSystem.exists(flight.statusFile) ? FileSystem.readText(flight.statusFile) : "";
         FileSystem.removeIfExists(flight.statusFile);
         FileSystem.removeIfExists(flight.errorFile);
@@ -179,6 +244,7 @@ class Transport {  // one curl process per request
     // itself, so for the rest of a file it is given those bytes on its input, and told where they belong
     // and how many they are. The answer is read with `landed` once `flying` says the curl has ended.
     public TransportFlight begin(string method, string url, Vector<string> headers, string path, long long offset = 0LL) {
+        if (!self.isUrlAllowed(url)) { return TransportFlight(null, f"Refused non-HTTPS URL: {url}"); }
         string headerFile = self.temporary("headers");
         string bodyFile = self.temporary("body");
         Vector<string> said = [];
@@ -187,8 +253,9 @@ class Transport {  // one curl process per request
             long long size = FileSystem.stat(path).size;
             said.extend([f"Content-Range: bytes {offset}-{size - 1LL}/{size}", f"Content-Length: {size - offset}", "Transfer-Encoding:"]);  // a length of its own, and so no chunks
         }
-        string request = self.sealed([url], said);
-        Vector<string> arguments = self.arguments(method, request, headerFile);
+        Vector<string> urls = [url];
+        string request = self.sealed(urls, said);
+        Vector<string> arguments = self.arguments(method, request, headerFile, self.needsHttpProto(urls));
         arguments.push("--speed-limit");
         arguments.push("1");
         arguments.push("--speed-time");
@@ -199,8 +266,16 @@ class Transport {  // one curl process per request
         arguments.push(offset > 0LL ? "-" : path);
         string statusFile = self.temporary("status");
         string errorFile = self.temporary("errors");
-        string sending = offset > 0LL ? "tail -c \"+$first\" -- \"$file\" | curl \"$@\"" : "curl \"$@\"";
-        Vector<string> script = ["-c", f"status=$1; errors=$2; first=$3; file=$4; shift 4; {sending} > \"$status\" 2> \"$errors\"", "sh", statusFile, errorFile, f"{offset + 1LL}", path];
+        string tailRcFile = "";
+        Vector<string> script = [];
+        if (offset > 0LL) {
+            tailRcFile = self.temporary("tailrc");
+            // POSIX pipefail + backgrounded wait so SIGTERM triggers the trap immediately and kills both tail and curl.
+            string bodyScript = "umask 077; status=$1; errors=$2; first=$3; file=$4; tailrc=$5; shift 5; trap 'trap - TERM INT HUP; kill -TERM 0 2>/dev/null; exit 143' TERM INT HUP; ( ( tail -c \"+$first\" -- \"$file\"; echo $? > \"$tailrc\" ) | curl \"$@\" > \"$status\" 2> \"$errors\" ) & pid=$!; wait \"$pid\"; crc=$?; trc=$(cat \"$tailrc\" 2>/dev/null || echo 1); rm -f \"$tailrc\"; if [ \"$crc\" -ne 0 ]; then exit \"$crc\"; fi; if [ \"$trc\" -ne 0 ]; then exit \"$trc\"; fi; exit 0";
+            script = ["-c", bodyScript, "sh", statusFile, errorFile, f"{offset + 1LL}", path, tailRcFile];
+        } else {
+            script = ["-c", "umask 077; status=$1; errors=$2; shift 2; exec curl \"$@\" > \"$status\" 2> \"$errors\"", "sh", statusFile, errorFile];
+        }
         script.extend(arguments);
         TransportFlight flight = TransportFlight(BackgroundProcess.start("sh", script, killOnDrop=true));
         flight.request = request;
@@ -208,23 +283,39 @@ class Transport {  // one curl process per request
         flight.bodyFile = bodyFile;
         flight.statusFile = statusFile;
         flight.errorFile = errorFile;
+        flight.tailRcFile = tailRcFile;
         return flight;
     }
 
-    public bool flying(TransportFlight flight) { return flight.process.running(); }
+    public bool flying(TransportFlight flight) {
+        BackgroundProcess? proc = flight.process;
+        return proc != null && proc.running();
+    }
 
     public TransportResponse landed(TransportFlight flight) {
-        int code = flight.process.wait();
+        BackgroundProcess? proc = flight.process;
+        if (proc == null) {
+            TransportResponse refused = TransportResponse();
+            refused.error = flight.rejectedError.isEmpty() ? "transfer was not started" : flight.rejectedError;
+            return refused;
+        }
+        int code = proc.wait();
+        flight.process = null;
         string status = FileSystem.exists(flight.statusFile) ? FileSystem.readText(flight.statusFile) : "";
         string errors = FileSystem.exists(flight.errorFile) ? FileSystem.readText(flight.errorFile) : "";
         FileSystem.removeIfExists(flight.statusFile);
         FileSystem.removeIfExists(flight.errorFile);
+        if (!flight.tailRcFile.isEmpty()) { FileSystem.removeIfExists(flight.tailRcFile); }
         return self.finish(ExecResult(code, status, errors, "curl"), flight.request, flight.headerFile, flight.bodyFile, true);
     }
 
     public void abandon(TransportFlight flight) {  // its curl is stopped and nothing of it is kept
-        flight.process.stop();
-        for file in [flight.statusFile, flight.errorFile, flight.request, flight.headerFile, flight.bodyFile] {
+        BackgroundProcess? proc = flight.process;
+        if (proc != null) {
+            proc.stop(500);
+            flight.process = null;
+        }
+        for file in [flight.statusFile, flight.errorFile, flight.tailRcFile, flight.request, flight.headerFile, flight.bodyFile] {
             if (!file.isEmpty()) { FileSystem.removeIfExists(file); }
         }
         for path in flight.paths {

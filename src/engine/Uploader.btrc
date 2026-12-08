@@ -7,6 +7,7 @@ import ../remote/DriveApi.btrc;
 import ../remote/DriveFile.btrc;
 import ../store/Store.btrc;
 import ../store/StoreFile.btrc;
+import ../store/Volumes.btrc;
 import ../status/Held.btrc;
 import ./Planner.btrc;
 
@@ -73,7 +74,7 @@ class Uploader {
     public int quietSeconds = 5;
     public int deleteLimit = 50;  // 0: no brake
     public int deletePercent = 10;
-    public int deleteWindowSeconds = 600;  // stretch of time over which local deletions add up toward the brake; 0 counts one pass
+    public int deleteWindowSeconds = 86400;  // rolling 24-hour window over which local deletions add up toward the brake
     private Vector<long long> recentDeletions = [];  // Unix seconds of local deletions already sent within the window
     public bool overwriteConflicts = false;  // the conflict rule switched off: the last writer wins
     public bool braked = false;
@@ -103,14 +104,12 @@ class Uploader {
     private void saveRecentDeletions() {
         string path = self.store.journal("deleted");
         if (self.recentDeletions.length == 0) {
-            StorePaths.remove(path);
+            StorePaths.removeDurable(path);
             return;
         }
         Vector<string> lines = [];
         for when in self.recentDeletions { lines.push(f"{when}"); }
-        string staged = self.store.journal("deleted.new");
-        if (Path.writeAll(staged, Strings.join(lines, "\n") + "\n") && StorePaths.rename(staged, path)) { return; }
-        StorePaths.remove(staged);
+        StorePaths.writeAtomic(path, Strings.join(lines, "\n") + "\n", 0o600);
     }
 
     private void pruneRecentDeletions() {
@@ -141,6 +140,7 @@ class Uploader {
     }
 
     public void queue(string path) {  // look at this path in the tree
+        if (!Volumes.isValidRelativePath(path, false)) { return; }
         self.add(path);
         self.remember();
     }
@@ -157,6 +157,16 @@ class Uploader {
         Map<string, bool> held = {};
         for id in self.removals { held.put(id, true); }
         return held;
+    }
+
+    private string heldPathOf(string id) {
+        string kept = self.store.trashed(id);
+        if (kept.isEmpty()) { return ""; }
+        StoreFile? there = StoreFile.open(kept);
+        if (there == null) { return ""; }
+        string path = StorePaths.normalizeNfc(self.within(there.attribute("parent")) + there.attribute("local"));
+        there.close();
+        return path;
     }
 
     // What was deleted here and is still on the Drive while the brake holds; each is kept in the trash until it goes.
@@ -197,6 +207,82 @@ class Uploader {
     public void resume() {
         self.allowed = self.braked;  // a yes covers the batch that is waiting, never one that has yet to be made
         self.braked = false;
+    }
+
+    // Find the Drive id in `self.removals` matching `targetPath` (ignoring optional trailing slash and normalizing NFC).
+    private string findHeldRemovalId(string targetPath) {
+        string clean = Volumes.cleanRelativePath(targetPath);
+        if (clean.isEmpty()) { return ""; }
+        string targetNfc = StorePaths.normalizeNfc(clean);
+        for id in self.removals {
+            if (self.heldPathOf(id) == targetNfc) { return id; }
+        }
+        return "";
+    }
+
+    // Restore ONLY one specific held local deletion (and any deleted ancestor folders needed to host it)
+    // without touching any other held deletions. Returns number of restored entries (> 0), 0 if not found, or -1 on error.
+    public int putBackItem(string targetPath) {
+        if (!self.braked) { return 0; }
+        string targetId = self.findHeldRemovalId(targetPath);
+        if (targetId.isEmpty()) { return 0; }
+
+        Map<string, bool> pending = {};
+        for id in self.removals { pending.put(id, true); }
+
+        // Build ancestor-first chain so restoring a file inside a deleted folder restores its parent chain first,
+        // without restoring sibling files.
+        Vector<string> chain = [];
+        string cursor = targetId;
+        Map<string, bool> visited = {};
+        while (!cursor.isEmpty() && pending.has(cursor) && !visited.has(cursor)) {
+            visited.put(cursor, true);
+            chain.push(cursor);
+            StoreFile? held = StoreFile.open(self.store.trashed(cursor));
+            if (held == null) { break; }
+            string parentId = held.attribute("parent");
+            held.close();
+            cursor = pending.has(parentId) ? parentId : "";
+        }
+        chain.reverse();
+
+        int back = 0;
+        for id in chain {
+            int outcome = 0;
+            try { outcome = self.returned(id, pending); } catch (string error) { Console.error(f"drive: {error}"); }
+            if (outcome == 0) {
+                self.remember();
+                return back > 0 ? back : -1;
+            }
+            pending.remove(id);
+            self.removals.removeAll(id);
+            if (outcome == 1) { back++; }
+        }
+        if (self.removals.length == 0) {
+            self.braked = false;
+            self.allowed = false;
+        }
+        self.remember();
+        return back;
+    }
+
+    // Approve and carry out ONLY one specific held local deletion on Google Drive without affecting any other held item.
+    // Returns 1 on success, 0 if not found, -1 on failure (leaving item held).
+    public int allowDeleteItem(string targetPath) {
+        if (!self.braked) { return 0; }
+        string targetId = self.findHeldRemovalId(targetPath);
+        if (targetId.isEmpty()) { return 0; }
+        bool done = false;
+        try { done = self.remove(targetId); } catch (string error) { Console.error(f"drive: {error}"); }
+        self.follow();
+        if (!done) { return -1; }
+        self.removals.removeAll(targetId);
+        if (self.removals.length == 0) {
+            self.braked = false;
+            self.allowed = false;
+        }
+        self.remember();
+        return 1;
     }
 
     // The no to deletions made here that the brake is holding: each entry comes back as the Drive has it, and
@@ -251,8 +337,8 @@ class Uploader {
         string kind = line.substring(0, space);
         string subject = line.substring(space + 1, line.length - space - 1);
         if (kind == "removed") {
-            if (!self.removals.contains(subject)) { self.removals.push(subject); }
-        } else if (!subject.isEmpty()) {
+            if (DriveFile.isValidId(subject) && !self.removals.contains(subject)) { self.removals.push(subject); }
+        } else if (Volumes.isValidRelativePath(subject, false)) {
             self.add(subject);
         }
     }
@@ -300,18 +386,16 @@ class Uploader {
 
     public void note(string line) { self.take(line.trim()); }
 
-    private void remember() {  // what is still to do, kept where a restart finds it
+    private void remember() {  // what is still to do, durably persisted where a restart finds it
         Vector<string> lines = [];
         for path in self.paths { lines.push(f"changed {path}"); }
         for id in self.removals { lines.push(f"removed {id}"); }
         string work = self.store.journal("work");
         if (lines.length == 0) {
-            StorePaths.remove(work);
+            StorePaths.removeDurable(work);
             return;
         }
-        string staged = self.store.journal("work.new");
-        if (Path.writeAll(staged, Strings.join(lines, "\n") + "\n") && StorePaths.rename(staged, work)) { return; }
-        StorePaths.remove(staged);
+        StorePaths.writeAtomic(work, Strings.join(lines, "\n") + "\n", 0o600);
     }
 
     // Read what the door has written since last time.
@@ -325,7 +409,7 @@ class Uploader {
         if (!FileSystem.exists(taken) && !StorePaths.rename(self.store.journal("journal"), taken)) { return; }
         for line in Strings.split(FileSystem.readText(taken), "\n") { self.take(line.trim()); }
         self.remember();
-        StorePaths.remove(taken);
+        StorePaths.removeDurable(taken);
     }
 
     public bool offline = false;  // the last attempt could not reach the Drive
@@ -437,9 +521,10 @@ class Uploader {
     }
 
     // Whether a path is, or is inside, something that stays on this machine: the names programs give their
-    // unfinished and scratch files. They are sent once they are renamed to a real name.
+    // unfinished and scratch files, plus internal `.settling-*` temp names.
     public bool local(string path) {
         for name in Strings.split(path, "/") {
+            if (name.startsWith(".settling-")) { return true; }
             for pattern in self.ignored {
                 if (self.matches(name, pattern)) { return true; }
             }
@@ -447,9 +532,6 @@ class Uploader {
         return false;
     }
 
-    // A sending that ended without an answer may have succeeded. Before sending again, look: an entry of that
-    // name in that folder that the store does not hold, or holds only as the stand-in it made on hearing of it,
-    // and that matches what is here, is the one that was sent. Sending again would leave two.
     private DriveFile? arrived(string path, string parent, string name, StoreFile held, bool folder) {
         if (!self.doubted.has(path)) { return null; }
         DriveListing? listing = self.api.named(parent, name);
@@ -486,7 +568,11 @@ class Uploader {
     private string digest(StoreFile file) {
         SHA256 hash = SHA256();
         long long size = file.size();
-        for (long long at = 0LL; at < size; at += 1048576LL) { hash.appendBytes(file.read(at, 1048576)); }
+        for (long long at = 0LL; at < size; at += 1048576LL) {
+            Bytes? chunk = file.tryRead(at, 1048576);
+            if (chunk == null) { throw f"Read failed while hashing file at offset {at}"; }
+            hash.appendBytes(chunk);
+        }
         return hash.finish();
     }
 
@@ -501,13 +587,14 @@ class Uploader {
     // before its curl response has landed and been written down here.
     public bool ownUpload(DriveFile file) {
         if (file.isFolder() || file.trashed) { return false; }
+        string fileNameNfc = StorePaths.normalizeNfc(file.name);
         for flight in self.flights {
             if (!flight.isNew) {
                 if (flight.id != file.id) { continue; }
                 StoreFile? held = self.store.file(flight.id);
                 if (held == null || held.attribute("state") != "local" || held.attribute("revision") != flight.baseRevision) { continue; }
                 if (!self.sameContent(flight, held, file)) { continue; }
-                if (file.parent == held.attribute("parent") && file.name == held.attribute("name")) { return true; }
+                if (file.parent == held.attribute("parent") && fileNameNfc == StorePaths.normalizeNfc(held.attribute("name"))) { return true; }
                 // Our upload landed and another machine also renamed or moved it: note our revision so Mirror applies the move without a false conflict.
                 held.setAttribute("revision", file.revision);
                 held.setAttribute("version", f"{file.version}");
@@ -515,7 +602,7 @@ class Uploader {
                 held.setAttribute("synced", flight.before);
                 flight.adopted = true;
                 return false;
-            } else if (flight.parent == file.parent && flight.name == file.name) {
+            } else if (flight.parent == file.parent && StorePaths.normalizeNfc(flight.name) == fileNameNfc) {
                 string full = self.store.real(flight.path);
                 StoreFile? held = FileSystem.isSymlink(full) || !FileSystem.exists(full) ? null : StoreFile.open(full);
                 if (!self.sameContent(flight, held, file)) { continue; }
@@ -528,8 +615,6 @@ class Uploader {
         return false;
     }
 
-    // One file on its way, when its curl has ended: what the Drive made of it is written down here.
-    // A failure leaves the path waiting, and its session to go on from.
     private void landOne(UploadFlight flight) {
         string path = flight.path;
         DriveFile? sent = self.api.sent(flight.sending);
@@ -546,11 +631,10 @@ class Uploader {
                 self.uploaded++;
                 return;
             }
-            StoreFile? known = self.store.file(sent.id);  // by its id: renamed or deleted here meanwhile, it is the same file under its new name or in the trash
+            StoreFile? known = self.store.file(sent.id);
             if (known == null) { return; }
             StoreFile held = known;
             if (held.attribute("state") != "local" || held.attribute("revision") != flight.baseRevision) {
-                // Replaced on the Drive by another machine while this upload was on its way: leave the newer entry alone.
                 self.uploaded++;
                 return;
             }
@@ -562,15 +646,15 @@ class Uploader {
             return;
         }
         self.doubted.remove(path);
-        if (opened != null && opened.attribute("id") == sent.id) { return; }  // the feed told of it first and it is written down already
-        if (opened == null || !opened.attribute("id").isEmpty()) {  // gone from here while it was on its way, or the Drive's own file of that name by now: what was sent is one too many there
+        if (opened != null && opened.attribute("id") == sent.id) { return; }
+        if (opened == null || !opened.attribute("id").isEmpty()) {
             if (self.api.trash(sent.id) == null) { Console.error(f"drive: {path} changed here while it was being sent, and the copy that arrived on the Drive could not be trashed"); }
             return;
         }
         StoreFile held = opened;
-        if (self.feedTrashed.has(sent.id)) {  // another machine trashed this file on the Drive before our response landed
+        if (self.feedTrashed.has(sent.id)) {
             if (held.shape() == flight.before) {
-                self.store.adopt(full, sent, PathTools.basename(path));
+                self.store.adopt(full, sent, StorePaths.normalizeNfc(PathTools.basename(path)));
                 self.store.discard(sent.id);
                 self.uploaded++;
             }
@@ -578,11 +662,10 @@ class Uploader {
         }
         if (self.store.knows(sent.id)) {
             StoreFile? existing = self.store.file(sent.id);
-            if (existing != null && existing.attribute("state") == "cloud" && existing.attribute("revision") == sent.revision && existing.attribute("parent") == sent.parent && existing.attribute("name") == sent.name) {
+            if (existing != null && existing.attribute("state") == "cloud" && existing.attribute("revision") == sent.revision && existing.attribute("parent") == sent.parent && StorePaths.normalizeNfc(existing.attribute("name")) == StorePaths.normalizeNfc(sent.name)) {
                 existing.close();
                 self.store.absorb(sent.id);
             } else {
-                // Another machine already changed or moved this entry on the Drive before our response landed.
                 if (held.shape() == flight.before) {
                     held.close();
                     StorePaths.remove(full);
@@ -592,8 +675,8 @@ class Uploader {
                 return;
             }
         }
-        self.store.adopt(full, sent, PathTools.basename(path));
-        held.setAttribute("synced", flight.before);  // a write during the upload shows as a change next time
+        self.store.adopt(full, sent, StorePaths.normalizeNfc(PathTools.basename(path)));
+        held.setAttribute("synced", flight.before);
         self.uploaded++;
     }
 
@@ -663,7 +746,7 @@ class Uploader {
             parent = self.folderId(parentFull);
             if (parent.isEmpty()) { return false; }
         }
-        string local = PathTools.basename(path);
+        string local = StorePaths.normalizeNfc(PathTools.basename(path));
         string name = local.replace("∕", "/");
         string id = held.attribute("id");
         if (self.sendingId(id)) { return false; }  // renamed while its content is on its way
@@ -688,14 +771,14 @@ class Uploader {
             self.doubted.remove(path);
             self.refused.remove(path);
             self.store.adopt(full, sent, local);
-            held.setAttribute("synced", before);  // a write during the upload shows as a change next time
+            held.setAttribute("synced", before);
             self.uploaded++;
             return before == held.shape();
         }
-        if (held.attribute("parent") != parent || held.attribute("local") != local) {
+        if (held.attribute("parent") != parent || StorePaths.normalizeNfc(held.attribute("local")) != local) {
             DrivePatch patch = DrivePatch();
             patch.name = name;
-            if (!folder) { patch.modified = held.modified(); }  // the Drive would stamp the move as a modification; the file's own time is kept
+            if (!folder) { patch.modified = held.modified(); }
             if (held.attribute("parent") != parent) {
                 patch.addParent = parent;
                 patch.removeParent = held.attribute("parent");
@@ -712,8 +795,8 @@ class Uploader {
             int renames = self.store.renamedFrom.length;
             if (!left.isEmpty() && FileSystem.isDir(left)) { self.store.settle(left); }
             self.store.settle(parentFull);
-            if (self.store.renamedFrom.length != renames) { return false; }  // names changed under this path: look again
-            if (!folder && moved.revision != held.attribute("revision") && !self.store.changedHere(id)) {  // new content arrived while the move was waiting
+            if (self.store.renamedFrom.length != renames) { return false; }
+            if (!folder && moved.revision != held.attribute("revision") && !self.store.changedHere(id)) {
                 self.store.update(moved);
                 return true;
             }
@@ -728,7 +811,7 @@ class Uploader {
         PlanSide theirs = remote == null || remote.trashed ? SIDE_DELETED : remote.revision == held.attribute("revision") ? SIDE_SAME : SIDE_CHANGED;
         PlanAction action = Planner.decide(SIDE_CHANGED, theirs);
         if (action == PLAN_KEEP_BOTH && self.overwriteConflicts) { action = PLAN_UPLOAD; }
-        if (action == PLAN_UPLOAD_NEW) {  // deleted on the Drive, changed here: the change is kept as a new file
+        if (action == PLAN_UPLOAD_NEW) {
             self.detach(held);
             return self.sync(path);
         }
@@ -742,7 +825,7 @@ class Uploader {
 
     // Trash on the Drive what was deleted here. True when there is nothing more to do for it.
     private bool remove(string id) {
-        if (self.sendingId(id)) { return false; }  // its own content is on its way: what the Drive makes of that is not a change made there
+        if (self.sendingId(id)) { return false; }  // its own content is on its way
         string kept = self.store.trashed(id);
         StoreFile? held = StoreFile.open(kept);
         DriveFile? remote = self.api.file(id);
@@ -760,14 +843,11 @@ class Uploader {
         return true;
     }
 
-    // Do what is ready. Deletions first, so a name that was freed is free on the Drive before something takes it;
-    // then paths, shallowest first, so a new folder exists before what is in it.
     public int sliceMilliseconds = 200;  // how long one call may work before the engine answers the door and commands again
     public bool unfinished = false;  // the last call stopped at that limit with more to look at: call again without waiting
     private int tried = 0;  // deletions already attempted in this round
 
-    // One slice of a round, and at least one entry of it. A round tries each deletion once and looks at each
-    // path once; what a slice leaves stays where it is, and the round ends with the last path.
+    // One slice of a round, and at least one entry of it.
     public void work() {
         self.unfinished = false;
         self.land();
@@ -791,7 +871,7 @@ class Uploader {
                     try { done = self.remove(self.removals.get(self.tried)); } catch (string error) { Console.error(f"drive: {error}"); }
                     self.follow();
                     worked++;
-                    if (done) { self.removals.remove(self.tried); } else { self.tried++; }  // one that fails waits for the next round
+                    if (done) { self.removals.remove(self.tried); } else { self.tried++; }
                 }
                 if (self.removals.length == 0) {
                     if (self.allowed) {
@@ -802,13 +882,13 @@ class Uploader {
                 }
             }
         }
-        while (self.paths.length > 0) {  // a conflict adds a path while this runs
+        while (self.paths.length > 0) {
             if (worked > 0 && MonotonicClock.milliseconds() >= until) {
                 self.unfinished = true;
                 return;
             }
             worked++;
-            if (self.unsorted) {  // kept last-first, so the next one is taken off the end
+            if (self.unsorted) {
                 self.paths.sort();
                 self.paths.reverse();
                 self.unsorted = false;

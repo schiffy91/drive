@@ -1,6 +1,7 @@
 import Library.System.FileSystem;
 import Library.System.FileSystem.IO;
 
+import ../remote/DriveFile.btrc;
 import ./StoreFile.btrc;
 
 // Folders of the tree that are kept on another volume, named by their path in the Drive. In the main tree each
@@ -15,17 +16,50 @@ class Volumes {
 
     public Volumes(string root) { self.root = root; }
 
+    // Validate a Drive-relative path: rejects NUL bytes, control chars, absolute paths,
+    // drive-letter prefixes, empty segments, and `.` / `..` traversal components.
+    class bool isValidRelativePath(string path, bool allowEmpty = false) {
+        if (path == null) { return false; }
+        if (path.isEmpty()) { return allowEmpty; }
+        if (path.startsWith("/") || path.startsWith("\\")) { return false; }
+        if (path.length >= 2 && path.charAt(1) == ':') {
+            char first = path.charAt(0);
+            if ((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) { return false; }
+        }
+        Bytes raw = Bytes.fromString(path);
+        for (int i = 0; i < raw.length; i++) {
+            int b = raw.get(i);
+            if (b == 0 || b == '\r' || b == '\n' || b == '\t' || b == '\\') { return false; }
+        }
+        Vector<string> parts = Strings.split(path, "/");
+        for part in parts {
+            if (part.isEmpty() || part == "." || part == "..") { return false; }
+        }
+        return true;
+    }
+
+    // Strip a single optional trailing slash (as used for folder display paths like "Saves/") and validate.
+    // Returns "" when invalid.
+    class string cleanRelativePath(string path) {
+        if (path == null || path.isEmpty()) { return ""; }
+        string trimmed = path;
+        if (trimmed.length > 1 && trimmed.endsWith("/")) { trimmed = trimmed.substring(0, trimmed.length - 1); }
+        return Volumes.isValidRelativePath(trimmed, false) ? trimmed : "";
+    }
+
     // Hard-link path for a Drive file id in `home`'s `ids/` directory.
     class string idLink(string home, string id) {
+        if (!DriveFile.isValidId(id)) { throw f"Invalid Drive file id: {id}"; }
         string bucket = id.length >= 2 ? id.substring(id.length - 2, 2) : "__";
         return f"{home}/ids/{bucket}/{id}";
     }
 
-    // "PATH=LOCATION"; false when it is not that.
+    // "PATH=LOCATION"; false when it is not that or PATH escapes the tree.
     public bool place(string declared) {
         int at = declared.indexOf("=");
         if (at <= 0 || at + 1 >= declared.length) { return false; }
         string path = declared.substring(0, at);
+        if (!Volumes.isValidRelativePath(path, false)) { return false; }
         self.declaredPaths.push(path);
         self.paths.push(path);
         self.locations.push(declared.substring(at + 1, declared.length - at - 1));
@@ -39,7 +73,7 @@ class Volumes {
         if (!FileSystem.exists(file)) { return; }
         for line in Strings.split(FileSystem.readText(file), "\n") {
             Vector<string> parts = Strings.split(line.trim(), "\t");
-            if (parts.length != 2 || parts.get(0).isEmpty() || parts.get(1).isEmpty()) { continue; }
+            if (parts.length != 2 || !Volumes.isValidRelativePath(parts.get(0), false) || !Volumes.isValidRelativePath(parts.get(1), false)) { continue; }
             int index = self.declaredPaths.indexOf(parts.get(0));
             if (index >= 0) { self.paths.set(index, parts.get(1)); }
         }
@@ -52,17 +86,15 @@ class Volumes {
         }
         string file = self.root + "/placed";
         if (lines.length == 0) {
-            StorePaths.remove(file);
+            StorePaths.removeDurable(file);
             return;
         }
-        string staged = self.root + "/tmp/placed.new";
-        if (Path.writeAll(staged, Strings.join(lines, "\n") + "\n") && StorePaths.rename(staged, file)) { return; }
-        StorePaths.remove(staged);
+        StorePaths.writeAtomic(file, Strings.join(lines, "\n") + "\n", 0o600);
     }
 
     // Update any placed folder at or under `fromLogical` when another machine renames or moves it to `toLogical`.
     public bool followMove(string fromLogical, string toLogical) {
-        if (fromLogical.isEmpty() || toLogical.isEmpty() || fromLogical == toLogical) { return false; }
+        if (!Volumes.isValidRelativePath(fromLogical, false) || !Volumes.isValidRelativePath(toLogical, false) || fromLogical == toLogical) { return false; }
         bool changed = false;
         for (int index = 0; index < self.paths.length; index++) {
             string current = self.paths.get(index);
@@ -119,11 +151,21 @@ class Volumes {
         return false;
     }
 
-    // Where a path in the tree really is.
+    // Where a path in the tree really is. Strictly rejects path traversal or escapes outside the sync root.
     public string real(string path) {
+        if (!Volumes.isValidRelativePath(path, true)) { throw f"Invalid sync path: {path}"; }
         int index = self.holding(path);
-        if (index >= 0) { return self.shown(index) + path.substring(self.paths.get(index).length, path.length - self.paths.get(index).length); }
-        return path.isEmpty() ? self.tree() : f"{self.tree()}/{path}";
+        if (index >= 0) {
+            string base = self.shown(index);
+            string suffix = path.substring(self.paths.get(index).length, path.length - self.paths.get(index).length);
+            string resolved = base + suffix;
+            if (resolved != base && !resolved.startsWith(base + "/")) { throw f"Sync path escapes volume root: {path}"; }
+            return resolved;
+        }
+        string rootTree = self.tree();
+        string resolved = path.isEmpty() ? rootTree : f"{rootTree}/{path}";
+        if (resolved != rootTree && !resolved.startsWith(rootTree + "/")) { throw f"Sync path escapes sync root: {path}"; }
+        return resolved;
     }
 
     // The path in the tree of a real path; "" for the top.

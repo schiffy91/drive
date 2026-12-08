@@ -22,11 +22,27 @@ import ./remote/DriveApi.btrc;
 import ./remote/DriveFile.btrc;
 import ./remote/Transport.btrc;
 import ./store/Store.btrc;
+import ./store/StoreFile.btrc;
+import ./store/Volumes.btrc;
 
 class Drive {
     // Where requests keep their headers and bodies while they run: a folder of this command's own, inside the
     // client's runtime folder. A shared name under /tmp belonged to whoever made it first.
     class string scratch(CLICommandLine options) { return options.option("--scratch", f"{Drive.runtime(options)}/requests-{options.operand(0, "drive")}-{Platform.pid()}"); }
+
+    class Transport transport(CLICommandLine options) {
+        Transport transport = Transport(Drive.scratch(options));
+        if (options.has("--api")) {
+            string apiBase = options.option("--api", "");
+            if (Transport.isLoopbackHttpUrl(apiBase)) {
+                transport.allowLocalHttp = true;
+            } else if (options.has("--allow-test-http") && apiBase.startsWith("http://")) {
+                transport.allowLocalHttp = true;
+                transport.allowedHttpOrigin = apiBase;
+            }
+        }
+        return transport;
+    }
 
     class DriveApi api(CLICommandLine options) {
         string home = Environment.get("HOME", "");
@@ -34,7 +50,7 @@ class Drive {
         if (options.has("--rclone")) { credentials = DriveCredentials.fromRclone(options.option("--rclone", ""), options.option("--remote", "gdrive")); }
         else { credentials = DriveCredentials.load(options.option("--credentials", f"{home}/.config/drive/credentials.json")); }
         if (credentials == null) { throw "No Drive sign-in found (see --credentials and --rclone)"; }
-        DriveApi api = DriveApi(Transport(Drive.scratch(options)), credentials);
+        DriveApi api = DriveApi(Drive.transport(options), credentials);
         if (!options.has("--rclone")) { api.signInFile = options.option("--credentials", f"{home}/.config/drive/credentials.json"); }
         if (options.has("--api")) {
             api.apiBase = options.option("--api", "");
@@ -97,19 +113,21 @@ class Drive {
 
     // This machine's name, for what is made in its name: its subscription, the copies it sets aside.
     class string machine() {
-        string name = FileSystem.readText("/proc/sys/kernel/hostname").trim();
+        string name = Platform.hostname().trim();
         return name.isEmpty() ? "this-machine" : name;
     }
 
-    class string runtime(CLICommandLine options) { return options.option("--runtime", Environment.get("DRIVE_RUNTIME", Environment.get("XDG_RUNTIME_DIR", "/run") + "/drive")); }
+    class string runtime(CLICommandLine options) { return options.option("--runtime", DrivePlatform.defaultRuntimeDir()); }
 
     // The mount: forwards to the store's tree and asks the engine for what is not downloaded.
     class void door(CLICommandLine options) {
         string store = options.option("--store", "");
         string directory = options.option("--mount", "");
         if (store.isEmpty() || directory.isEmpty()) { throw "usage: drive door --store DIR --mount DIR [--runtime DIR] [--allow-others]"; }
-        FileSystem.mkdirp(Drive.runtime(options));
-        Door door = Door(store, Drive.runtime(options) + "/door.sock");
+        string runtimeDir = Drive.runtime(options);
+        FileSystem.mkdirp(runtimeDir, 0o700);
+        FileSystem.chmod(runtimeDir, 0o700);
+        Door door = Door(store, runtimeDir + "/door.sock");
         door.readOnly = options.has("--read-only");
         door.unguarded = options.has("--unguarded");
         door.speaks = options.option("--speaks", f"{door.speaks}").toInt();
@@ -177,10 +195,11 @@ class Drive {
         engine.uploader.maxUploads = options.option("--uploads", "4").toInt();
         if (engine.uploader.maxUploads < 1) { throw "--uploads must be at least 1"; }
         engine.uploader.deleteLimit = options.option("--delete-limit", "50").toInt();
-        engine.uploader.deleteWindowSeconds = options.option("--delete-window", "600").toInt();
+        engine.uploader.deleteWindowSeconds = options.option("--delete-window", "86400").toInt();
         engine.uploader.fullSeconds = options.option("--full-wait", "300").toInt();
         engine.uploader.overwriteConflicts = options.has("--overwrite-conflicts");
         engine.following().deleteLimit = engine.uploader.deleteLimit;
+        engine.following().deleteWindowSeconds = engine.uploader.deleteWindowSeconds;
         engine.following().catchupPages = options.option("--catchup-pages", "200").toInt();
         engine.thumbnails.mount = options.option("--mount", "");
         string cacheBase = Environment.get("XDG_CACHE_HOME", "");
@@ -226,10 +245,9 @@ class Drive {
         if (client == null) { throw "No OAuth client found: pass --client FILE, --client-id ID (with --client-secret-file FILE), or --rclone FILE"; }
         Vector<string> scopes = ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/pubsub"];
         for extra in options.values("--scope") { scopes.push(extra); }
-        Transport transport = Transport(Drive.scratch(options));
+        Transport transport = Drive.transport(options);
         string tokenUrl = options.has("--api") ? options.option("--api", "") + "/token" : "https://oauth2.googleapis.com/token";
-        DriveCredentials granted = Login.run(client, scopes, transport, options.option("--port", "53683").toInt(), options.option("--wait", "300").toInt(), tokenUrl);
-        FileSystem.mkdirp(PathTools.dirname(path));
+        DriveCredentials granted = Login.run(client, scopes, transport, options.option("--port", "53683").toInt(), options.option("--wait", "300").toInt(), tokenUrl, !options.has("--no-browser"));
         Login.save(granted, path);
         Console.log(f"Signed in; kept in {path} (granted: {granted.scope})");
     }
@@ -320,9 +338,13 @@ class Drive {
             Console.log(f"trash: {DriveCount.words(progress.trashFiles)} {progress.trashFiles == 1 ? "file" : "files"}, {DriveSize.words(progress.trashBytes)}");
             return;
         }
-        string part = DriveUsage.file() + ".part";
-        Path.writeAll(part, measured);
-        StorePaths.rename(part, DriveUsage.file());
+        string usageFile = DriveUsage.file(Drive.runtime(options));
+        string usageDir = PathTools.dirname(usageFile);
+        if (!usageDir.isEmpty() && usageDir != ".") {
+            FileSystem.mkdirp(usageDir, 0o700);
+            FileSystem.chmod(usageDir, 0o700);
+        }
+        StorePaths.writeAtomic(usageFile, measured, 0o600);
     }
 
     class string padded(string text, int width, bool right = false) {
@@ -360,6 +382,26 @@ class Drive {
             return;
         }
         Console.log(f"{answer.substring(3, answer.length - 3)} entries are coming back from the Drive; nothing was deleted there.");
+    }
+
+    // Restore ONLY one specific held item without touching any other held deletions.
+    class void keepItem(CLICommandLine options) {
+        string rawPath = Drive.treePath(options, options.operand(1, ""));
+        string path = Volumes.cleanRelativePath(rawPath);
+        if (path.isEmpty()) { throw "usage: drive keep-item PATH   (relative path in the Drive, or under the mount)"; }
+        string answer = Drive.asked(options, f"keep-item\t{path}", 600);
+        if (!answer.startsWith("ok ")) { throw answer.isEmpty() ? "The engine did not answer." : answer; }
+        Console.log(f"Restored {path} ({answer.substring(3, answer.length - 3)} {answer.substring(3, answer.length - 3) == "1" ? "entry" : "entries"}).");
+    }
+
+    // Approve deleting ONLY one specific held item without releasing any other held deletions.
+    class void allowDeleteItem(CLICommandLine options) {
+        string rawPath = Drive.treePath(options, options.operand(1, ""));
+        string path = Volumes.cleanRelativePath(rawPath);
+        if (path.isEmpty()) { throw "usage: drive allow-delete-item PATH   (relative path in the Drive, or under the mount)"; }
+        string answer = Drive.asked(options, f"allow-delete-item\t{path}", 600);
+        if (!answer.startsWith("ok ")) { throw answer.isEmpty() ? "The engine did not answer." : answer; }
+        Console.log(f"Allowed deletion of {path}.");
     }
 
     class string asked(CLICommandLine options, string message, int seconds) {
@@ -544,6 +586,8 @@ class Drive {
         else if (command == "usage") { Drive.usage(options); }
         else if (command == "resume") { Drive.ask(options, "resume"); }
         else if (command == "keep") { Drive.putBack(options); }  // the no to held deletions made here: they come back
+        else if (command == "keep-item") { Drive.keepItem(options); }
+        else if (command == "allow-delete-item") { Drive.allowDeleteItem(options); }
         else if (command == "held") { Drive.held(options); }  // what the delete brake is holding
         else if (command == "pin" || command == "unpin" || command == "place") { Drive.pin(options, command); }
         else if (command == "pins") { Drive.ask(options, "pins"); }

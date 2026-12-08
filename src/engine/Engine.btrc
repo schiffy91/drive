@@ -7,8 +7,10 @@ import Library.System.Process;
 
 import ../door/Channel.btrc;
 import ../remote/DriveApi.btrc;
+import ../remote/DriveFile.btrc;
 import ../store/Store.btrc;
 import ../store/StoreFile.btrc;
+import ../store/Volumes.btrc;
 import ../status/Held.btrc;
 import ./Mirror.btrc;
 import ./Readers.btrc;
@@ -166,7 +168,11 @@ class Engine {
         if (expected.isEmpty()) { return true; }
         SHA256 digest = SHA256();
         long long size = file.size();
-        for (long long at = 0LL; at < size; at += 1048576LL) { digest.appendBytes(file.read(at, 1048576)); }
+        for (long long at = 0LL; at < size; at += 1048576LL) {
+            Bytes? chunk = file.tryRead(at, 1048576);
+            if (chunk == null) { return false; }
+            digest.appendBytes(chunk);
+        }
         return digest.finish() == expected;
     }
 
@@ -685,6 +691,10 @@ class Engine {
             door.send(f"{opening ? "opened" : "done"} {words.get(1)} error");
             return;
         }
+        if (!DriveFile.isValidId(words.get(2))) {
+            door.send(f"{opening ? "opened" : "done"} {words.get(1)} error");
+            return;
+        }
         Reader who = self.readers.identify(words.get(opening ? 3 : 5).toInt());
         string verdict = self.readers.verdict(who, words.get(2), opening ? 0LL : words.get(4).toLong());
         if (verdict == "ok") {
@@ -730,23 +740,89 @@ class Engine {
         self.held = still;
     }
 
+    private bool isSafeExternalSource(string source) {
+        if (source == null || source.isEmpty()) { return false; }
+        Bytes raw = Bytes.fromString(source);
+        for (int i = 0; i < raw.length; i++) {
+            int b = raw.get(i);
+            if (b == 0 || b == '\r' || b == '\n') { return false; }
+        }
+        return true;
+    }
+
+    private int writeHeldFile() {
+        Vector<HeldEntry> entries = [];
+        if (self.mirror.braked) { entries = self.mirror.heldEntries(); }
+        for entry in self.uploader.heldEntries() { entries.push(entry); }
+        string file = self.socket.replace("door.sock", "held");
+        if (!StorePaths.writeAtomic(file, HeldList.text(entries), 0o600)) { return -1; }
+        return entries.length;
+    }
+
     // One line from the command line: what it asks, and the answer.
-    private string command(Channel? door, string message) {
+    public string command(Channel? door, string message) {
         Vector<string> fields = Strings.split(message, "\t");
         if (fields.length == 4 && fields.get(0) == "take") {
+            if (!self.isSafeExternalSource(fields.get(2)) || !Volumes.isValidRelativePath(fields.get(3), false)) { return "invalid path\n"; }
             string outcome = self.store.take(fields.get(2), self.store.real(fields.get(3)), fields.get(1));
             if (outcome == "adopted") { self.thumbnails.onDownloadedPath(fields.get(3)); }
             return outcome + "\n";
         }
-        if (fields.length == 2 && fields.get(0) == "expect") { return self.store.expected(self.store.real(fields.get(1))) + "\n"; }
-        if (fields.length == 4 && fields.get(0) == "probe") { return self.store.probe(fields.get(2), self.store.real(fields.get(3)), fields.get(1)) + "\n"; }
+        if (fields.length == 2 && fields.get(0) == "expect") {
+            if (!Volumes.isValidRelativePath(fields.get(1), false)) { return "invalid path\n"; }
+            return self.store.expected(self.store.real(fields.get(1))) + "\n";
+        }
+        if (fields.length == 4 && fields.get(0) == "probe") {
+            if (!self.isSafeExternalSource(fields.get(2)) || !Volumes.isValidRelativePath(fields.get(3), false)) { return "invalid path\n"; }
+            return self.store.probe(fields.get(2), self.store.real(fields.get(3)), fields.get(1)) + "\n";
+        }
         if (fields.length == 3 && fields.get(0) == "bring") {
+            if (!self.isSafeExternalSource(fields.get(1)) || !Volumes.isValidRelativePath(fields.get(2), false)) { return "invalid path\n"; }
             string outcome = self.store.unavailable(fields.get(2)) ? "unavailable" : self.store.bring(fields.get(1), self.store.real(fields.get(2)));
             if (outcome == "added") { self.uploader.queue(fields.get(2)); }
             return outcome + "\n";
         }
+        if (fields.length == 2 && fields.get(0) == "keep-item") {
+            string clean = Volumes.cleanRelativePath(fields.get(1));
+            if (clean.isEmpty()) { return "invalid path\n"; }
+            int back = self.uploader.putBackItem(clean);
+            if (back > 0) {
+                self.due = 0LL;
+                self.writeHeldFile();
+                return f"ok {back}\n";
+            }
+            if (back < 0) { return "cannot restore item right now\n"; }
+            int kept = self.mirror.keepItem(clean);
+            if (kept > 0) {
+                self.due = 0LL;
+                self.writeHeldFile();
+                return f"ok {kept}\n";
+            }
+            if (kept == -2) { return "cannot restore: item was permanently deleted on Google Drive and has no local copy\n"; }
+            if (kept < 0) { return "cannot restore item right now\n"; }
+            return "not found in held deletions\n";
+        }
+        if (fields.length == 2 && fields.get(0) == "allow-delete-item") {
+            string clean = Volumes.cleanRelativePath(fields.get(1));
+            if (clean.isEmpty()) { return "invalid path\n"; }
+            int done = self.uploader.allowDeleteItem(clean);
+            if (done > 0) {
+                self.due = 0LL;
+                self.writeHeldFile();
+                return "ok 1\n";
+            }
+            if (done < 0) { return "cannot delete item right now\n"; }
+            int remoteDone = self.mirror.allowDeleteItem(clean);
+            if (remoteDone > 0) {
+                self.due = 0LL;
+                self.writeHeldFile();
+                return "ok 1\n";
+            }
+            return "not found in held deletions\n";
+        }
         if (fields.length == 2 && (fields.get(0) == "pin" || fields.get(0) == "unpin")) {
-            string path = fields.get(1);
+            string path = Volumes.cleanRelativePath(fields.get(1));
+            if (path.isEmpty()) { return "invalid path\n"; }
             if (fields.get(0) == "pin") {
                 if (!FileSystem.isDir(self.store.real(path))) { return "that is not a folder in the Drive\n"; }
                 if (!self.pins.contains(path)) { self.pins.push(path); }
@@ -758,17 +834,20 @@ class Engine {
                 if (!line.trim().isEmpty() && line.trim() != path) { byHand.push(line.trim()); }
             }
             if (fields.get(0) == "pin") { byHand.push(path); }
-            Path.writeAll(self.pinsFile(), byHand.length == 0 ? "" : Strings.join(byHand, "\n") + "\n");
+            if (byHand.length == 0) { StorePaths.removeDurable(self.pinsFile()); }
+            else { StorePaths.writeAtomic(self.pinsFile(), Strings.join(byHand, "\n") + "\n", 0o600); }
             self.wantAll();
             return "ok\n";
         }
         if (fields.length == 2 && fields.get(0) == "place") {
+            string path = Volumes.cleanRelativePath(fields.get(1));
+            if (path.isEmpty()) { return "invalid path\n"; }
             string outcome = "";
-            try { outcome = self.store.transplant(fields.get(1)); } catch (string error) { outcome = error; }
+            try { outcome = self.store.transplant(path); } catch (string error) { outcome = error; }
             if (outcome == "empty") {
                 // A blank volume in place of one that held the folder: its files were known only through the other
                 // volume. Reading the whole Drive again brings them back as not downloaded; nothing is removed.
-                Console.error(f"drive: {fields.get(1)} arrived on an empty volume; reading the Drive again to find its files");
+                Console.error(f"drive: {path} arrived on an empty volume; reading the Drive again to find its files");
                 self.store.setPosition("");
                 self.due = 0LL;
                 outcome = "ok";
@@ -807,22 +886,20 @@ class Engine {
             self.uploader.resume();
             self.mirror.resume();
             self.due = 0LL;
+            self.writeHeldFile();
             return "ok\n";
         }
         if (words.length == 1 && words.get(0) == "keep") {  // the no: what was deleted here and is held comes back from the Drive
             if (!self.uploader.braked) { return "Nothing deleted here is waiting.\n"; }
             int back = self.uploader.putBack();
             self.due = 0LL;
+            self.writeHeldFile();
             return f"ok {back}\n";
         }
         if (words.length == 1 && words.get(0) == "held") {  // list what the brake holds, in a file: it can be long
-            Vector<HeldEntry> entries = [];
-            if (self.mirror.braked) { entries = self.mirror.heldEntries(); }
-            for entry in self.uploader.heldEntries() { entries.push(entry); }
-            string file = self.socket.replace("door.sock", "held");
-            Path.writeAll(file + ".part", HeldList.text(entries));
-            if (!StorePaths.rename(file + ".part", file)) { return "cannot write the list\n"; }
-            return f"ok {entries.length}\n";
+            int count = self.writeHeldFile();
+            if (count < 0) { return "cannot write the list\n"; }
+            return f"ok {count}\n";
         }
         if (words.length == 1 && words.get(0) == "progress") { return self.progress(door != null && door.isOpen()); }
         if (words.length == 1 && words.get(0) == "status") {
@@ -868,13 +945,12 @@ class Engine {
         return Strings.join(lines, "\n") + "\n";
     }
 
-    // The same facts in a file beside the sockets, rewritten when they change, for the tray and status window.
+    // The same facts in a file beside the sockets, rewritten atomically when they change, for the tray and status window.
     private void tell(bool door) {
         string facts = self.progress(door);
         if (facts == self.told) { return; }
         string file = self.socket.replace("door.sock", "progress");
-        Path.writeAll(file + ".part", facts);
-        if (StorePaths.rename(file + ".part", file)) { self.told = facts; }
+        if (StorePaths.writeAtomic(file, facts, 0o600)) { self.told = facts; }
     }
 
     private bool current() {  // the tree as the Drive is now; false when the Drive cannot be reached
@@ -969,7 +1045,12 @@ class Engine {
     public void run() {
         // Two engines on one store would each send what the other already sent.
         if (!StorePaths.lock(self.store.temporary("../engine.lock"))) { throw "Another engine is already working on this store"; }
-        Path.writeAll(self.socket.replace("door.sock", "progress"), f"engine {Platform.pid()}\nstarting yes\n");  // the scan takes a while on a slow disk
+        string runtimeDir = PathTools.dirname(self.socket);
+        if (!runtimeDir.isEmpty() && runtimeDir != ".") {
+            FileSystem.mkdirp(runtimeDir, 0o700);
+            FileSystem.chmod(runtimeDir, 0o700);
+        }
+        StorePaths.writeAtomic(self.socket.replace("door.sock", "progress"), f"engine {Platform.pid()}\nstarting yes\n", 0o600);  // the scan takes a while on a slow disk
         long long began = MonotonicClock.milliseconds();
         self.store.scan();
         long long scanned = MonotonicClock.milliseconds();

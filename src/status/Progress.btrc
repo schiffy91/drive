@@ -1,9 +1,38 @@
 import Library.System.FileSystem;
+import Library.System.FileSystem.ApplicationDirectories;
 import Library.System.Platform;
 import Library.System.Process;
 
-// Cross-platform helpers for desktop actions and process checks across macOS and Linux.
+// Cross-platform helpers for desktop actions, runtime directory resolution, and process checks across macOS, Linux, and Windows.
 class DrivePlatform {
+	class string trimTrailingSlash(string path) {
+		string out = path;
+		while (out.length > 1 && out.endsWith("/")) { out = out.substring(0, out.length - 1); }
+		return out;
+	}
+
+	// User-owned runtime directory (0700): DRIVE_RUNTIME -> XDG_RUNTIME_DIR/drive -> ApplicationDirectories -> TMPDIR -> /tmp/drive-<euid>.
+	// Never falls back to root-owned `/run/drive`.
+	class string defaultRuntimeDir() {
+		string explicit = Environment.get("DRIVE_RUNTIME", "").trim();
+		if (!explicit.isEmpty()) { return DrivePlatform.trimTrailingSlash(explicit); }
+		string xdg = Environment.get("XDG_RUNTIME_DIR", "").trim();
+		if (!xdg.isEmpty()) { return DrivePlatform.trimTrailingSlash(xdg) + "/drive"; }
+		ApplicationDirectoryResolve resolved = ApplicationDirectories.resolveStandard();
+		if (resolved.ok()) {
+			ApplicationDirectoryRoots roots = resolved.value();
+			string candidate = DrivePlatform.trimTrailingSlash(roots.cacheRoot()) + "/drive/run";
+			// Unix socket sun_path is 104 bytes on macOS; keep candidate short enough for `/engine.sock`.
+			if (candidate.length <= 84) { return candidate; }
+		}
+		string tmp = Environment.get("TMPDIR", "").trim();
+		if (!tmp.isEmpty()) {
+			string candidate = f"{DrivePlatform.trimTrailingSlash(tmp)}/drive-{Platform.euid()}";
+			if (candidate.length <= 84) { return candidate; }
+		}
+		return f"/tmp/drive-{Platform.euid()}";
+	}
+
 	class bool isProcessRunning(string pidText) {
 		string trimmed = pidText.trim();
 		if (trimmed.isEmpty()) { return false; }
@@ -19,18 +48,84 @@ class DrivePlatform {
 		return probe.ok() && probe.trimmed() == trimmed;
 	}
 
-	class string openFolderCommand(string path) {
-		string quoted = ShellWords.quote(path);
-		if (Platform.isMacOS()) { return f"open {quoted} > /dev/null 2>&1"; }
-		if (Platform.isWindows()) { return f"explorer {quoted}"; }
-		return f"setsid --fork xdg-open {quoted} > /dev/null 2>&1 < /dev/null";
+	// Reject NUL bytes, newlines, and control characters from local filesystem paths before spawning launchers.
+	class bool isSafeLocalPath(string path) {
+		if (path == null || path.isEmpty()) { return false; }
+		Bytes raw = Bytes.fromString(path);
+		for (int i = 0; i < raw.length; i++) {
+			int b = raw.get(i);
+			if (b < 0x20 || b == 0x7F) { return false; }
+		}
+		return true;
 	}
 
+	// Safe Windows command-line quoting for explorer.exe: rejects cmd.exe metacharacters that cannot be safely
+	// escaped inside shell strings, and wraps in double quotes (never POSIX single quotes).
+	class string windowsSafeQuote(string path) {
+		if (!DrivePlatform.isSafeLocalPath(path)) { return ""; }
+		for (int i = 0; i < path.length; i++) {
+			char c = path.charAt(i);
+			if (c == '"' || c == '&' || c == '|' || c == '<' || c == '>' || c == '^' || c == '%' || c == '!' || c == ';') { return ""; }
+		}
+		return f"\"{path}\"";
+	}
+
+	// Argv-safe folder opener (never invokes a shell).
+	class bool openFolder(string path) {
+		if (!DrivePlatform.isSafeLocalPath(path)) { return false; }
+		string safePath = path.startsWith("-") ? f"./{path}" : path;
+		try {
+			if (Platform.isMacOS()) { return Process.run("/usr/bin/open", [safePath], timeoutMilliseconds=5000).ok(); }
+			if (Platform.isWindows()) {
+				BackgroundProcess.start("explorer.exe", [safePath], stdout=COMMAND_OUTPUT_SUPPRESS, stderr=COMMAND_OUTPUT_SUPPRESS, stdinMode=CHILD_STDIN_NULL, killOnDrop=false);
+				return true;
+			}
+			string? xdg = Process.findExecutable("xdg-open");
+			if (xdg == null) { return false; }
+			BackgroundProcess.start(xdg, [safePath], stdout=COMMAND_OUTPUT_SUPPRESS, stderr=COMMAND_OUTPUT_SUPPRESS, stdinMode=CHILD_STDIN_NULL, killOnDrop=false);
+			return true;
+		} catch (string error) {
+			return false;
+		}
+	}
+
+	// Argv-safe clipboard writer (delivers text via stdin pipe, never interpolates into a shell).
+	class bool copyText(string text) {
+		if (text == null) { return false; }
+		try {
+			if (Platform.isMacOS()) { return Process.run("/usr/bin/pbcopy", [], stdinData=text, timeoutMilliseconds=3000).ok(); }
+			if (Platform.isWindows()) { return Process.run("clip.exe", [], stdinData=text, timeoutMilliseconds=3000).ok(); }
+			string? wlCopy = Process.findExecutable("wl-copy");
+			if (wlCopy != null && Process.run(wlCopy, [], stdinData=text, timeoutMilliseconds=3000).ok()) { return true; }
+			string? xclip = Process.findExecutable("xclip");
+			if (xclip != null && Process.run(xclip, ["-selection", "clipboard"], stdinData=text, timeoutMilliseconds=3000).ok()) { return true; }
+			string? xsel = Process.findExecutable("xsel");
+			if (xsel != null && Process.run(xsel, ["--clipboard", "--input"], stdinData=text, timeoutMilliseconds=3000).ok()) { return true; }
+			return false;
+		} catch (string error) {
+			return false;
+		}
+	}
+
+	// Command-string formatter for SystemTray menu items (strict path validation + OS-appropriate quoting).
 	class string openFolderMenuCommand(string path) {
-		string quoted = ShellWords.quote(path);
-		if (Platform.isMacOS()) { return f"open {quoted}"; }
-		if (Platform.isWindows()) { return f"explorer {quoted}"; }
+		if (!DrivePlatform.isSafeLocalPath(path)) { return ""; }
+		string safePath = path.startsWith("-") ? f"./{path}" : path;
+		if (Platform.isWindows()) {
+			string winQuoted = DrivePlatform.windowsSafeQuote(safePath);
+			return winQuoted.isEmpty() ? "" : f"explorer.exe {winQuoted}";
+		}
+		string quoted = ShellWords.quote(safePath);
+		if (Platform.isMacOS()) { return f"/usr/bin/open {quoted}"; }
 		return f"xdg-open {quoted}";
+	}
+
+	class string openFolderCommand(string path) {
+		string menuCmd = DrivePlatform.openFolderMenuCommand(path);
+		if (menuCmd.isEmpty()) { return ""; }
+		if (Platform.isMacOS()) { return f"{menuCmd} > /dev/null 2>&1"; }
+		if (Platform.isWindows()) { return menuCmd; }
+		return f"setsid --fork {menuCmd} > /dev/null 2>&1 < /dev/null";
 	}
 
 	class string detachedCommand(string command) {
@@ -273,7 +368,10 @@ class DriveProgress {
 
 // Cached usage measurements written by `drive usage --save` and read by the status window.
 class DriveUsage {
-	class string file() { return Environment.get("XDG_RUNTIME_DIR", "/tmp") + "/drive-usage"; }
+	class string file(string runtime = "") {
+		string dir = runtime.isEmpty() ? DrivePlatform.defaultRuntimeDir() : DrivePlatform.trimTrailingSlash(runtime);
+		return dir + "/usage";
+	}
 
 	// The measured numbers put onto the pins of a newer progress, by path.
 	class void apply(DriveProgress progress, string measured) {

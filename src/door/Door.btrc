@@ -206,7 +206,12 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
             return;
         }
         if (!open.cloud || open.file.has((long long)offset, length)) {
-            reply.data(open.file.read((long long)offset, (int)length));
+            Bytes? chunk = open.file.tryRead((long long)offset, (int)length);
+            if (chunk == null) {
+                reply.fail(UserspaceError.fromNative(StorePaths.lastErrno()));
+                return;
+            }
+            reply.data(chunk);
             return;
         }
         Channel? engine = self.asked();
@@ -549,7 +554,12 @@ class Door implements IUserspaceFileSystem, IUserspaceWriter, IUserspaceLinker, 
         } else if (!self.opens.get(wait.handle).file.has(wait.offset, (long long)wait.size)) {
             wait.reply.fail(UserspaceError.stale());  // fetched into the file that replaced this one: never read a hole as data
         } else {
-            wait.reply.data(self.opens.get(wait.handle).file.read(wait.offset, wait.size));
+            Bytes? chunk = self.opens.get(wait.handle).file.tryRead(wait.offset, wait.size);
+            if (chunk == null) {
+                wait.reply.fail(UserspaceError.fromNative(StorePaths.lastErrno()));
+            } else {
+                wait.reply.data(chunk);
+            }
         }
     }
 

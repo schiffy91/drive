@@ -1,5 +1,6 @@
 import Library.System.FileSystem;
-import Library.System.FileSystem.IO;
+
+import ./StoreFile.btrc;
 
 class StoreFormat {  // which shape of store this client reads and writes
     class int current() { return 1; }  // raised when what is kept on disk changes shape
@@ -14,6 +15,6 @@ class StoreFormat {  // which shape of store this client reads and writes
 
     class void mark(string root) {  // once its folders are there
         string file = root + "/format";
-        if (!FileSystem.exists(file) && !Path.writeAll(file, f"{StoreFormat.current()}\n")) { throw f"Cannot prepare the store at {root}"; }
+        if (!FileSystem.exists(file) && !StorePaths.writeAtomic(file, f"{StoreFormat.current()}\n", 0o600)) { throw f"Cannot prepare the store at {root}"; }
     }
 }

@@ -63,7 +63,7 @@ class DriveTray {
 }
 
 int main() {
-	string runtime = Environment.get("DRIVE_RUNTIME", Environment.get("XDG_RUNTIME_DIR", "/run") + "/drive");
+	string runtime = DrivePlatform.defaultRuntimeDir();
 	string icons = Environment.get("DRIVE_TRAY_ICONS", "");
 	string window = Environment.get("DRIVE_TRAY_WINDOW", "drive-status");
 	string mount = Environment.get("DRIVE_MOUNT", Environment.get("HOME", "") + "/Drive");

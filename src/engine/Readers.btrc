@@ -50,13 +50,12 @@ class Readers {
     private void save() {
         JSONValue stored = JSONValue.makeObject();
         for key in self.decisions.keys().sorted() { stored.set(key, JSONValue.makeString(self.decisions.get(key))); }
-        string staged = self.path + ".new";
-        if (Path.writeAll(staged, stored.document())) { rename(staged, self.path); }
+        StorePaths.writeAtomic(self.path, stored.document(), 0o600);
     }
 
     private Vector<string> arguments(int process) {
         Vector<string> arguments = [];
-        Bytes raw = StorePaths.contents(f"/proc/{process}/cmdline");
+        Bytes raw = StorePaths.processArguments(process);
         Bytes word = Bytes();
         for (int index = 0; index < raw.length; index++) {
             if (raw.get(index) != 0) {
@@ -78,9 +77,11 @@ class Readers {
     }
 
     // A program is known by its name; a script by its interpreter and its own path, so allowing one script allows no other.
+    // Uses `proc_pidpath()` + `KERN_PROCARGS2` on macOS and `/proc/<pid>/exe` + `/proc/<pid>/cmdline` on Linux.
     public Reader identify(int process) {
         if (process <= 0) { return Reader("unknown", "a program this machine cannot identify"); }
-        string program = PathTools.basename(FileSystem.readLink(f"/proc/{process}/exe"));
+        string fullPath = StorePaths.processPath(process);
+        string program = fullPath.isEmpty() ? "" : PathTools.basename(fullPath);
         if (program.isEmpty()) { return Reader("unknown", "a program this machine cannot identify"); }
         if (program.startsWith(".") && program.endsWith("-wrapped")) { program = program.substring(1, program.length - 9); }  // Nix wrappers
         Vector<string> arguments = self.arguments(process);

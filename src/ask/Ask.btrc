@@ -4,6 +4,7 @@ import Library.System.Terminal.Console;
 import Library.UI.Native;
 
 import ../door/Channel.btrc;
+import ../status/Progress.btrc;
 import ./AskDialog.btrc;
 
 // Sends the user's decision back to the running engine over its local socket and quits.
@@ -37,7 +38,7 @@ int main(Vector<string> given) {
 	}
 	string reader = given.get(0);
 	string label = given.get(1);
-	string socket = Environment.get("DRIVE_RUNTIME", Environment.get("XDG_RUNTIME_DIR", "/run") + "/drive") + "/engine.sock";
+	string socket = DrivePlatform.defaultRuntimeDir() + "/engine.sock";
 	GUI.initialize();
 	var actions = CallbackScope();
 	try {

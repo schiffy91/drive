@@ -21,6 +21,7 @@ class StoreContract {
         self.base = f"http://127.0.0.1:{port}";
         self.scratch = scratch;
         self.transport = Transport(scratch + "/transport");
+        self.transport.allowLocalHttp = true;
         DriveCredentials credentials = DriveCredentials();
         credentials.refreshToken = "refresh-ok";
         self.api = DriveApi(self.transport, credentials);
