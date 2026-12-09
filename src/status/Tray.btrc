@@ -3,6 +3,7 @@ import Library.System.Platform;
 import Library.System.Process;
 import Library.System.Terminal.Console;
 import Library.UI.Native.Tray;
+import Library.UI.Native.Tray.TrayModel;
 
 import ./Progress.btrc;
 
@@ -13,6 +14,7 @@ class DriveTray {
 	private string icons;
 	private SystemTray tray;
 	private bool measured = false;  // the kept folders were measured since they last changed
+	private BackgroundProcess? measureProc = null;
 
 	public DriveTray(string runtime, string icons, string window, string mount) {
 		self.runtime = runtime;
@@ -21,7 +23,10 @@ class DriveTray {
 		string togglePause = "if drive progress | grep -q '^paused yes'; then drive unpause; else drive pause; fi > /dev/null";
 		string checkPaused = "drive progress | grep -q '^paused yes'";
 		string statusProbe = "drive status 2>/dev/null | head -n 1 || echo 'Not running'";
-		self.tray.icon(self.picture("offline")).tip("Google Drive").onClick(window).status("Status", statusProbe).item("Show Status", window).item("Open Drive Folder", DrivePlatform.openFolderMenuCommand(mount)).checkItem("Pause Downloads", togglePause, checkPaused).item("Quit", TraySignal.quit());
+		self.tray.icon(self.picture("offline")).tip("Google Drive").onClickArgv(window).status("Status", statusProbe).itemArgv("Show Status", window);
+		TrayCommand openFolder = DrivePlatform.openFolderMenuCommand(mount);
+		if (!openFolder.isEmpty()) { self.tray.itemArgv("Open Drive Folder", openFolder.executable, openFolder.args); }
+		self.tray.checkItem("Pause Downloads", togglePause, checkPaused).item("Quit", TraySignal.quit());
 	}
 
 	// macOS NSStatusItem loads raster PNGs cleanly via NSImageRep; Linux SNI uses SVG directly.
@@ -38,9 +43,16 @@ class DriveTray {
 		self.tray.setIcon(self.picture(progress.icon()));
 		self.tray.setTip(progress.tip());
 		self.tray.refreshCheckItems();
+		// Reap finished background usage measurement if any.
+		var pendingMeasure = self.measureProc;
+		if (pendingMeasure != null && !pendingMeasure.isRunning()) { self.measureProc = null; }
 		// Measuring walks every kept file, so it is left to another process, and only once things have settled.
 		bool settled = progress.state() == "synced";
-		if (settled && !self.measured) { UnixShell().run(DrivePlatform.detachedCommand("drive usage --save"), logFailure=false); }
+		if (settled && !self.measured && self.measureProc == null) {
+			try {
+				self.measureProc = BackgroundProcess.start("drive", ["usage", "--save"], stdout=COMMAND_OUTPUT_SUPPRESS, stderr=COMMAND_OUTPUT_SUPPRESS, stdinMode=CHILD_STDIN_NULL, killOnDrop=false);
+			} catch (string ignored) {}
+		}
 		self.measured = settled;
 	}
 

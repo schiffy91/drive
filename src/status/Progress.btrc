@@ -2,6 +2,7 @@ import Library.System.FileSystem;
 import Library.System.FileSystem.ApplicationDirectories;
 import Library.System.Platform;
 import Library.System.Process;
+import Library.UI.Native.Tray.TrayModel;
 
 // Cross-platform helpers for desktop actions, runtime directory resolution, and process checks across macOS, Linux, and Windows.
 class DrivePlatform {
@@ -107,36 +108,13 @@ class DrivePlatform {
 		}
 	}
 
-	// Command-string formatter for SystemTray menu items (strict path validation + OS-appropriate quoting).
-	class string openFolderMenuCommand(string path) {
-		if (!DrivePlatform.isSafeLocalPath(path)) { return ""; }
+	// Structured argv command for SystemTray "Open Drive Folder" (strict path validation, zero shell interpolation).
+	class TrayCommand openFolderMenuCommand(string path) {
+		if (!DrivePlatform.isSafeLocalPath(path)) { return TrayCommand(""); }
 		string safePath = path.startsWith("-") ? f"./{path}" : path;
-		if (Platform.isWindows()) {
-			string winQuoted = DrivePlatform.windowsSafeQuote(safePath);
-			return winQuoted.isEmpty() ? "" : f"explorer.exe {winQuoted}";
-		}
-		string quoted = ShellWords.quote(safePath);
-		if (Platform.isMacOS()) { return f"/usr/bin/open {quoted}"; }
-		return f"xdg-open {quoted}";
-	}
-
-	class string openFolderCommand(string path) {
-		string menuCmd = DrivePlatform.openFolderMenuCommand(path);
-		if (menuCmd.isEmpty()) { return ""; }
-		if (Platform.isMacOS()) { return f"{menuCmd} > /dev/null 2>&1"; }
-		if (Platform.isWindows()) { return menuCmd; }
-		return f"setsid --fork {menuCmd} > /dev/null 2>&1 < /dev/null";
-	}
-
-	class string detachedCommand(string command) {
-		if (Platform.isLinux()) { return f"setsid --fork {command} > /dev/null 2>&1 < /dev/null"; }
-		return f"{command} > /dev/null 2>&1 < /dev/null &";
-	}
-
-	class string copyTextCommand(string text) {
-		string quoted = ShellWords.quote(text);
-		if (Platform.isMacOS()) { return f"printf %s {quoted} | pbcopy"; }
-		return f"printf %s {quoted} | (wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || xsel --clipboard 2>/dev/null)";
+		if (Platform.isMacOS()) { return TrayCommand("/usr/bin/open", [safePath]); }
+		if (Platform.isWindows()) { return TrayCommand("explorer.exe", [safePath]); }
+		return TrayCommand("xdg-open", [safePath]);
 	}
 
 	class string primaryKeyLabel() { return Platform.isApple() ? "Cmd" : "Ctrl"; }
