@@ -1,151 +1,76 @@
 # drive
 
-Google Drive at a mount point on Linux. Every file is in its place; its contents are downloaded when a
-program opens it, and folders you pin are kept downloaded. Changes made here are uploaded, changes made
-elsewhere arrive, and a large batch of deletions waits for a yes.
+Native Google Drive sync daemon, Linux FUSE mount, and desktop status UI written in [BTRC](https://github.com/schiffy91/btrc) with on-demand downloads, pinned folders, and 0.02% idle CPU usage.
 
-Written in [BTRC](https://github.com/schiffy91/btrc). `PLAN.md` is the design and the record of how it
-was measured and put into use.
+## What ships
 
-## Layout
+- `drive-door` serves the Linux FUSE mount (`~/Drive`) with no network access and stays mounted across NixOS switches (`restartIfChanged = false`), while `drive-engine` handles sync, parallel uploads and downloads, resumable upload sessions, and per-reader download budgets.
+- A rolling 24-hour mass-deletion brake persists local and remote deletion counts across restarts (`--delete-window 86400`, `--delete-limit 50`, or more than 3 items exceeding 10% of the tree) and pauses deletions until reviewed. Restore or approve individual items over IPC with `drive keep-item PATH` and `drive allow-delete-item PATH` (or from the Status window), or act on the whole batch with `drive keep` and `drive resume`.
+- State files and journals use atomic writes with `F_FULLFSYNC` or `fsync` plus parent-directory `fsync` and startup `.settling-*` recovery. File names pass through C11 UAX #15 Unicode NFC normalization (`src/store/UnicodeNfc.h`) and UTF-8 codepoint-safe truncation (`<= 240` bytes).
+- Local sockets (`door.sock`, `engine.sock`) are locked to mode `0600` inside `0700` runtime directories with peer UID verification via `SO_PEERCRED` (Linux) and `getpeereid` (macOS). OAuth tokens live in `0700`/`0600` `~/.config/drive/credentials.json`, Drive file IDs and relative paths are strictly validated, and transport is HTTPS-only (`curl --proto =https --proto-redir =https`, passing URLs and headers via private `0600` config files so secrets never appear on argv).
+- Includes a native Status window (`drive-status`), system tray (`drive-tray`), reader download prompt (`drive-ask`), and a KDE Dolphin pin/unpin context menu plugin.
 
-```
-flake.nix          packages, nixosModules.default, checks, nightly, devShells
-src/               the client: engine, door (the mount), store, remote (the Drive API), status, ask, push,
-                   auth, and testing/FakeDrive.btrc, a Drive API from memory for the tests
-nix/package.nix    the five programs, built with btrc.lib.buildPackage
-nix/module.nix     services.drive
-tests/             unit programs and VM scenarios; tests/lib lays a build out as the checkout is
-ci/                the jobs a local pass can stand in for, and the script that builds the checks
-```
+## Quick start
 
-## Using it
+Enable the NixOS module:
 
 ```nix
-inputs.drive = { url = "github:schiffy91/drive"; inputs.nixpkgs.follows = "nixpkgs"; inputs.btrc.follows = "btrc"; };
+{
+  inputs.drive = {
+    url = "github:schiffy91/drive";
+    inputs.nixpkgs.follows = "nixpkgs";
+    inputs.btrc.follows = "btrc";
+  };
 
-# in a NixOS configuration
-imports = [ inputs.drive.nixosModules.default ];
-services.drive = {
-  enable = true;
-  user = "me";
-  pinned = [ "Documents" ];
-};
+  imports = [ inputs.drive.nixosModules.default ];
+  services.drive = {
+    enable = true;
+    user = "me";
+    pinned = [ "Documents" ];
+  };
+}
 ```
 
-Then, once, as that user, sign in with `drive auth`. Google requires an OAuth client ID from your own
-Google Cloud project:
+Then sign in once as that user with a Desktop OAuth client ID from your Google Cloud project (with Google Drive API enabled, plus Cloud Pub/Sub and Workspace Events APIs if using `drive push`):
 
-1. In Google Cloud Console, create (or pick) a project and enable the **Google Drive API** (and
-   **Cloud Pub/Sub API** + **Google Workspace Events API** if you plan to use `drive push`).
-2. Under **APIs & Services -> Credentials**, create an **OAuth client ID** of type **Desktop app** and
-   download its JSON file.
-3. Run `drive auth --client client_secret.json` (or `drive auth --client-id ID --client-secret-file FILE`,
-   or omit `--client-secret-file` to enter the secret at a hidden prompt so it never appears on a command
-   line). Machines that already have an rclone configuration can still pass
-   `drive auth --rclone FILE` (the remote `gdrive`, or `--remote NAME`).
+```sh
+drive auth --client client_secret.json
+```
 
-After the browser consent completes, the token is stored with mode `0600` in `~/.config/drive/credentials.json`
-and later runs of `drive auth` reuse that client. The Drive appears at `~/Drive`.
+You can also pass `--client-id ID --client-secret-file FILE` (or enter the secret at a hidden prompt) or import an rclone remote via `drive auth --rclone FILE`. Tokens save with mode `0600` inside `0700` `~/.config/drive`, and the Drive mounts at `~/Drive`. On hosts with an ephemeral root, persist `services.drive.statePaths` (`/var/lib/drive` and `~/.config/drive`).
 
-`services.drive.statePaths` (read-only) lists what has to outlive a reinstall or an erased root: the store
-under `/var/lib/drive` and the sign-in in `~/.config/drive`. The module persists nothing by itself; a host
-that erases its root adds these paths to what it keeps. The other options are in `nix/module.nix`, each
-with its description: where the Drive is mounted and stored, folders placed on another volume, how much
-may stay downloaded, which programs may never cause a download, names that are never sent, and the tray
-icon.
+`drive-door` and `drive-engine` run as system units so suspend freezes user processes before the FUSE server. Full module options live in [`nix/module.nix`](nix/module.nix).
 
-Two system units do the work, `drive-door` (the mount, no network) and `drive-engine` (everything that
-talks to Google). They are system units because a suspend freezes user units first, and a program waiting
-on a mount whose server is frozen can never freeze.
-
-## Commands
+## Common commands
 
 | Command | What it does |
-|---|---|
-| `drive auth` | sign in; the token is kept in `~/.config/drive` |
-| `drive status` | online or not, what is waiting to be sent or downloaded, and why it waits; `starting` while the engine still reads what is on this machine |
-| `drive held` | the deletions the brake is holding, each with where it was deleted |
-| `drive resume` | yes: let the held deletions through |
-| `drive keep` | no: bring back what was deleted here and is held |
-| `drive readers` | programs that were stopped from downloading |
-| `drive pause`, `drive unpause` | stop and start downloads |
+| --- | --- |
+| `drive auth` | Sign in via browser OAuth and store `0600` credentials in `~/.config/drive` |
+| `drive status` | Show online state, queued uploads/downloads, and waiting reasons |
+| `drive held` | List deletions paused by the rolling 24-hour delete brake |
+| `drive keep-item PATH` | Restore one specific held deletion without changing other held items |
+| `drive allow-delete-item PATH` | Approve deleting one specific held item without releasing the rest |
+| `drive keep` / `drive resume` | Restore all locally deleted held items, or let the whole waiting batch proceed |
+| `drive pin` / `unpin` / `place` | Keep a folder downloaded, unpin it, or place it on another volume |
+| `drive readers` | Inspect or answer programs blocked from triggering on-demand downloads |
+| `drive pause` / `unpause` | Pause or resume pinned downloads |
+| `drive verify [FOLDER]` | Check store bookkeeping or compare downloaded files against Drive checksums |
 
-## Across an update
+## Verification
 
-A system switch leaves the mount up: `drive-door` is not restarted when its package changes
-(`restartIfChanged = false`), so files open under `~/Drive` stay open, and the engine is restarted behind
-it. The door that keeps running is the old one until the next boot or `systemctl restart drive-door`.
-Door and engine greet each other with the version of what they say to each other. If the versions
-differ, downloaded files work as before, a file that is not downloaded refuses to open, `drive status`
-says `door of another version`, and each side says once in its log which versions met.
+All checks run against in-memory `drive-fake` with no live Google Drive traffic:
 
-## The delete brake
+| Command | What it runs |
+| --- | --- |
+| `make unit` | `ci/checks.sh unit`: `unit-planner`, `unit-remote`, and `unit-security` (socket UID/mode, path traversal, NFC/UTF-8 truncation, `.settling-*` recovery, and per-item IPC) |
+| `make vm` | `ci/checks.sh vm` (needs KVM): 15 NixOS VM scenarios (`store`, `door`, `writes`, `crashes`, `held`, `refusals`, `convergence`, `mutations`, and UI/module checks) |
+| `make qa` | `./build/drive-qa`: declarative QASuite covering all 8 UI states, 32 transitions, 200-step monkey, scroll and 60-step live resize sweeps, and 1.5 s idle CPU check |
+| `make lint` | `nix flake check --no-build` |
 
-A batch of more deletions than `--delete-limit` (50), or of more than three when they are over a tenth of
-everything there is, made here or reported by the Drive, is not carried out. On the Drive's side the count
-runs across pages of the change feed until the store is current; on this machine it adds up every deletion
-made within `--delete-window` (ten minutes), and both counts survive a restart of the engine. Once past the
-limit the rest wait, listed by `drive held`, until `drive resume` or `drive keep`. The batch is still held
-after the engine or the machine restarts, and a yes covers only the batch that was waiting when it was given.
+`make testkit` links BTRC's test kit at `tests/testkit` for local development.
 
-## When in doubt
+## Platforms and status
 
-The client deletes nothing on a guess, and says what it did not understand:
+The FUSE mount (`drive-door`), `drive-engine`, NixOS module (`services.drive`), and flake packages target Linux (`x86_64-linux` and `aarch64-linux`). On macOS, the native Status window, store/IPC/OAuth durability primitives (`F_FULLFSYNC`, `getpeereid`, `proc_pidpath`), security contract tests, and declarative QA suite (`make qa`) build and run natively; the FUSE mount is Linux-only.
 
-- Only a change the Drive calls removed or trashed is a deletion. A change that arrives without a
-  readable description of its file is left out and named in the log; what is here stays as it is.
-- If the Drive no longer has the place its changes were read to, the whole Drive is read again. That
-  removes nothing: what the Drive deleted in between stays here until it is deleted here, and a file
-  changed on both sides is kept twice.
-- The store names its format in the file `format` (1 today). The engine and the door refuse a store in
-  any other format before touching it.
-- The sign-in and every request's address reach `curl` in a private file under the runtime directory,
-  never on its command line, which every process on the machine can read.
-
-## Tests
-
-```
-ci/checks.sh unit     # two programs built and run: the planner's rules, the Drive API client
-ci/checks.sh vm       # fifteen VM scenarios against the fake Drive; needs KVM
-nix build .#nightly.x86_64-linux.convergence-seeds   # the convergence scenario over three seeds
-nix build .#nightly.x86_64-linux.profile-sync        # a measurement, not a check: a sync under perf; result/by-library.txt says where the time went
-```
-
-Every test uses `drive-fake`. Nothing in this repository talks to a real Drive.
-
-| Check | What it proves |
-|---|---|
-| `unit-planner`, `unit-remote` | the rule for each pair of local and remote states; the API client against the fake, with failures, expiry and paging, an upload cut off and taken up again, and nothing secret on a command line |
-| `vm-store`, `vm-door`, `vm-readers`, `vm-writes` | the store's facts on a real filesystem; the mount, also against an engine of another version; who may cause a download; uploads, the engine answering while a long one is on its way, conflicts and the delete brake |
-| `vm-pinning`, `vm-placement`, `vm-crashes`, `vm-convergence` | pinned folders, a large one arriving without being held in memory, and a start that does not look at each file; a folder on another volume; an engine killed mid-read and mid-upload, an upload cut off that goes on after the engine's restart, and what the status says before it listens; two clients ending with one tree |
-| `vm-held`, `vm-held-placed`, `vm-refusals` | held deletions across an engine restart and a reboot; yes and no inside a placed folder; a full disk, a full Drive, a withdrawn sign-in, a Drive that keeps saying later, an unreadable change, a forgotten feed position and a store in another format |
-| `vm-dialog`, `vm-tray`, `vm-module` | the window that asks; the tray icon and its window; the units `services.drive` generates |
-| `vm-mutations` | each safety rule cut out of the client in turn: the scenario that covers it must then fail |
-
-CI: `ci/local.json` names `lint` (`nix flake check --no-build`), `unit` and `vm`. A pass recorded with
-[`ci-local`](https://github.com/schiffy91/ci-local) on the owner's machine stands in for the same job on
-GitHub; `vm` runs only there.
-
-For the editor and a local compiler, `make testkit` links btrc's test library at `tests/testkit`, where a
-Nix build places it.
-
-## An upload that is cut off
-
-An upload goes to a session the Drive opens for it, and the session's address is kept in the store
-(`uploads/`, readable by the owner only) until the file is there. If the line drops, or the engine stops,
-the next try asks the session how many bytes it has and sends the rest, for as long as the file is the
-size and time it was; a file that changed meanwhile, or a session the Drive no longer has, starts anew. A
-session that turns out to hold the whole file gives the file back, so an upload whose answer was lost is
-not sent twice. curl resumes no HTTP upload by itself, so the rest of the file is piped to it with its place
-and length said.
-
-A file is sent by a curl that runs beside the engine. The engine looks ten times a second whether it has
-arrived and meanwhile answers the mount and the commands, so a large upload holds up nothing but the next
-upload and the reading of the remote feed. When the curl ends, what the Drive made of the file is written
-down; a file renamed here while it was on its way keeps its new name, and one deleted here stays deleted.
-
-## Known gaps
-
-What is known to be wrong or missing is an issue: https://github.com/schiffy91/drive/issues. macOS is not
-supported.
+Architecture notes and measurements are in [`PLAN.md`](PLAN.md). Open work is tracked in [GitHub issues](https://github.com/schiffy91/drive/issues).
